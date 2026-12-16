@@ -74,8 +74,10 @@ print(f"device: {device}, GPUs: {n_gpu}, channels: {a.channels}, seed: {a.seed}"
 train_set = BatvisionV2Dataset(cfg, "train.csv")
 val_set = BatvisionV2Dataset(cfg, "val.csv")
 test_set = BatvisionV2Dataset(cfg, "test.csv")
+# --overfit: N samples spread evenly over the whole training set (all rooms), not N neighbours
+overfit_idx = (np.linspace(0, len(train_set) - 1, a.overfit).astype(int).tolist() if a.overfit else None)
 if a.overfit:
-    idx = list(range(a.overfit))
+    idx = overfit_idx
     train_set = Subset(train_set, idx)
     val_set = test_set = Subset(BatvisionV2Dataset(cfg, "train.csv"), idx)
 print(f"samples: train {len(train_set)}, val {len(val_set)}, test {len(test_set)}")
@@ -160,8 +162,8 @@ if a.shuffle_audio:
 
 # no-audio dummy on the same samples: median training depth per pixel (best constant for L1)
 full_train = BatvisionV2Dataset(cfg, "train.csv")
-n_train = a.overfit if a.overfit else len(full_train)
-train_maps = np.stack([full_train[i][1][0].numpy() for i in range(n_train)])
+train_idx = overfit_idx if a.overfit else range(len(full_train))
+train_maps = np.stack([full_train[i][1][0].numpy() for i in train_idx])
 valid = np.where(train_maps > 0, train_maps, np.nan)
 median_map = np.nan_to_num(np.nanmedian(valid, axis=0), nan=np.nanmedian(valid))
 dummy = [compute_errors(test_set[i][1][0].numpy() * MAX_D, median_map * MAX_D) for i in range(len(test_set))]
