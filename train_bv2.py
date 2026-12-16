@@ -8,7 +8,8 @@ What this script adds:
   * a checkpoint every epoch (model + optimizer), so training can resume after a Kaggle timeout
   * --channels both / left / right, for the one ear vs two ears question
   * --overfit N, a quick test that trains and scores on the same N samples
-  * --shuffle_audio at test time, to check whether the model really listens
+  * --shuffle_audio at test time: each test sample hears audio recorded in a different location
+  * best.pt: weights from the epoch with the best validation d1 (test data never used to choose)
   * a no-audio dummy score on the same test set, with the same scoring
 
 Examples (run in a Kaggle notebook cell, prefix with !):
@@ -45,7 +46,7 @@ p.add_argument("--channels", default="both", choices=["both", "left", "right"])
 p.add_argument("--overfit", type=int, default=0, help="train and score on this many train samples only")
 p.add_argument("--workers", type=int, default=4)
 p.add_argument("--test_only", action="store_true", help="skip training, score the saved model on test")
-p.add_argument("--shuffle_audio", action="store_true", help="at test time, give each sample another sample's audio")
+p.add_argument("--shuffle_audio", action="store_true", help="at test time, give each sample the audio of a sample from another location")
 a = p.parse_args()
 warnings.filterwarnings("ignore", message="All-NaN slice")
 
@@ -99,26 +100,54 @@ def loader(ds, shuffle):
                       generator=g, pin_memory=(device == "cuda"))
 
 
-def evaluate(ds, shuffle_audio=False, max_items=None):
+def evaluate(ds):
     """Authors' metrics: per image on depth in metres, pixels with true depth 0 skipped, then averaged."""
     net.eval()
     errs = []
     with torch.no_grad():
         for audio, gt in loader(ds, shuffle=False):
-            audio = audio[:, pick]
-            if shuffle_audio:  # each sample gets its neighbour's audio, never its own
-                audio = audio.roll(1, dims=0)
-            pred = net(audio.to(device)).cpu().numpy()
+            pred = net(audio[:, pick].to(device)).cpu().numpy()
             gt = gt.numpy()
             for i in range(gt.shape[0]):
                 errs.append(compute_errors(gt[i] * MAX_D, pred[i] * MAX_D))
-            if max_items and len(errs) >= max_items:
-                break
     m = np.array(errs).mean(0)
     return dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
 
 
+def locations(ds):
+    """Location name of every sample, e.g. 'Attic'."""
+    if isinstance(ds, Subset):
+        return locations(ds.dataset)[ds.indices]
+    return ds.instances["audio path"].str.split("/").str[0].values
+
+
+class SwapAudio(torch.utils.data.Dataset):
+    """Sample i keeps its own depth map but gets the audio of sample perm[i]."""
+    def __init__(self, ds, perm):
+        self.ds, self.perm = ds, perm
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        return self.ds[self.perm[i]][0], self.ds[i][1]
+
+
+def wrong_audio_perm(ds, seed):
+    """For each sample, a random sample recorded in a DIFFERENT location (any other sample if only one)."""
+    rng = np.random.default_rng(seed)
+    loc = locations(ds)
+    perm = []
+    for i in range(len(loc)):
+        choices = np.flatnonzero(loc != loc[i])
+        if len(choices) == 0:
+            choices = np.array([j for j in range(len(loc)) if j != i])
+        perm.append(int(rng.choice(choices)))
+    return perm
+
+
 ckpt_path = os.path.join(a.out, "last.pt")
+best_path = os.path.join(a.out, "best.pt")  # weights from the epoch with the highest validation d1
 hist_path = os.path.join(a.out, "history.json")
 start, history = 1, []
 if os.path.exists(ckpt_path):
@@ -126,6 +155,7 @@ if os.path.exists(ckpt_path):
     core.load_state_dict(ck["model"]); opt.load_state_dict(ck["optimizer"])
     start, history = ck["epoch"] + 1, ck["history"]
     print(f"resumed from epoch {ck['epoch']}")
+best_d1 = max([h["val_d1"] for h in history], default=-1.0)
 
 if not a.test_only:
     with open(os.path.join(a.out, "settings.json"), "w") as f:
@@ -150,15 +180,24 @@ if not a.test_only:
         torch.save(dict(model=core.state_dict(), optimizer=opt.state_dict(), epoch=epoch,
                         history=history), ckpt_path + ".tmp")
         os.replace(ckpt_path + ".tmp", ckpt_path)  # never leaves a half-written checkpoint
+        if val["d1"] > best_d1:  # model choice uses validation data only, never test
+            best_d1 = val["d1"]
+            torch.save(dict(model=core.state_dict(), epoch=epoch, val={k: float(v) for k, v in val.items()}), best_path + ".tmp")
+            os.replace(best_path + ".tmp", best_path)
         with open(hist_path, "w") as f:
             json.dump(history, f, indent=1)
 
 # ---- final scores on test ----
 rows = {}
-res = evaluate(test_set)
-rows[f"U-Net ({a.channels})"] = res
-if a.shuffle_audio:
-    rows[f"U-Net ({a.channels}), shuffled audio"] = evaluate(test_set, shuffle_audio=True)
+name = f"U-Net ({a.channels})"
+rows[f"{name}, last epoch"] = evaluate(test_set)
+if os.path.exists(best_path):
+    bk = torch.load(best_path, map_location=device)
+    core.load_state_dict(bk["model"])
+    name = f"{name}, best val epoch {bk['epoch']}"
+    rows[name] = evaluate(test_set)
+if a.shuffle_audio:  # same weights as the row above, but every sample hears audio from another location
+    rows[f"{name}, wrong audio"] = evaluate(SwapAudio(test_set, wrong_audio_perm(test_set, a.seed)))
 
 # no-audio dummy on the same samples: median training depth per pixel (best constant for L1)
 full_train = BatvisionV2Dataset(cfg, "train.csv")
@@ -171,5 +210,6 @@ m = np.array(dummy).mean(0)
 rows["dummy: median map"] = dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
 
 table = pd.DataFrame(rows).T[["rmse", "rel", "log10", "d1", "d2", "d3"]].round(3)
+pd.set_option("display.width", 200)
 print(table)
 table.to_csv(os.path.join(a.out, "test_results.csv"))
