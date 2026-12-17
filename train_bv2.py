@@ -9,6 +9,8 @@ What this script adds:
   * --channels both / left / right, for the one ear vs two ears question
   * --overfit N, a quick test that trains and scores on the same N samples
   * --shuffle_audio at test time: each test sample hears audio recorded in a different location
+  * --holdout LOCATION: the unseen room test. That location is left out of training and validation,
+    and the model is scored only on it (its test rows, and all its rows)
   * best.pt: weights from the epoch with the best validation d1 (test data never used to choose)
   * a no-audio dummy score on the same test set, with the same scoring
 
@@ -16,6 +18,7 @@ Examples (run in a Kaggle notebook cell, prefix with !):
   python train_bv2.py --overfit 10 --epochs 100 --batch_size 10 --out runs/overfit10
   python train_bv2.py --out runs/both_seed0
   python train_bv2.py --out runs/both_seed0 --test_only --shuffle_audio
+  python train_bv2.py --holdout Attic --epochs 60 --out runs/holdout/Attic
 """
 import argparse
 import json
@@ -46,6 +49,7 @@ p.add_argument("--channels", default="both", choices=["both", "left", "right"])
 p.add_argument("--overfit", type=int, default=0, help="train and score on this many train samples only")
 p.add_argument("--workers", type=int, default=4)
 p.add_argument("--test_only", action="store_true", help="skip training, score the saved model on test")
+p.add_argument("--holdout", default="", help="location left out of training and validation, used only for testing")
 p.add_argument("--shuffle_audio", action="store_true", help="at test time, give each sample the audio of a sample from another location")
 a = p.parse_args()
 warnings.filterwarnings("ignore", message="All-NaN slice")
@@ -72,16 +76,26 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 n_gpu = torch.cuda.device_count()
 print(f"device: {device}, GPUs: {n_gpu}, channels: {a.channels}, seed: {a.seed}")
 
-train_set = BatvisionV2Dataset(cfg, "train.csv")
-val_set = BatvisionV2Dataset(cfg, "val.csv")
-test_set = BatvisionV2Dataset(cfg, "test.csv")
+ALL_LOCS = sorted(d for d in os.listdir(a.data) if os.path.isdir(os.path.join(a.data, d)))
+if a.holdout:
+    assert a.holdout in ALL_LOCS, f"--holdout must be one of {ALL_LOCS}"
+seen = [a.holdout] if a.holdout else None                       # rooms to hide from training
+unseen = [L for L in ALL_LOCS if L != a.holdout] if a.holdout else None  # rooms to hide from testing
+train_set = BatvisionV2Dataset(cfg, "train.csv", location_blacklist=seen)
+val_set = BatvisionV2Dataset(cfg, "val.csv", location_blacklist=seen)
+test_set = BatvisionV2Dataset(cfg, "test.csv", location_blacklist=unseen)
+test_sets = {"": test_set}
+if a.holdout:  # the unseen room: its test rows (to compare with the normal model) and all its rows
+    test_sets = {f", unseen room {a.holdout}, test rows": test_set,
+                 f", unseen room {a.holdout}, all rows": torch.utils.data.ConcatDataset(
+                     [BatvisionV2Dataset(cfg, f, location_blacklist=unseen) for f in ("train.csv", "val.csv", "test.csv")])}
 # --overfit: N samples spread evenly over the whole training set (all rooms), not N neighbours
 overfit_idx = (np.linspace(0, len(train_set) - 1, a.overfit).astype(int).tolist() if a.overfit else None)
 if a.overfit:
     idx = overfit_idx
     train_set = Subset(train_set, idx)
     val_set = test_set = Subset(BatvisionV2Dataset(cfg, "train.csv"), idx)
-print(f"samples: train {len(train_set)}, val {len(val_set)}, test {len(test_set)}")
+print(f"samples: train {len(train_set)}, val {len(val_set)}, " + ", ".join(f"test{k} {len(v)}" for k, v in test_sets.items()))
 
 pick = {"both": [0, 1], "left": [0], "right": [1]}[a.channels]
 in_ch = len(pick)
@@ -190,24 +204,29 @@ if not a.test_only:
 # ---- final scores on test ----
 rows = {}
 name = f"U-Net ({a.channels})"
-rows[f"{name}, last epoch"] = evaluate(test_set)
+for tag, ds in test_sets.items():
+    rows[f"{name}, last epoch{tag}"] = evaluate(ds)
 if os.path.exists(best_path):
     bk = torch.load(best_path, map_location=device)
     core.load_state_dict(bk["model"])
     name = f"{name}, best val epoch {bk['epoch']}"
-    rows[name] = evaluate(test_set)
-if a.shuffle_audio:  # same weights as the row above, but every sample hears audio from another location
+    for tag, ds in test_sets.items():
+        rows[f"{name}{tag}"] = evaluate(ds)
+if a.shuffle_audio and not a.holdout:  # same weights as the row above, but every sample hears audio from another location
     rows[f"{name}, wrong audio"] = evaluate(SwapAudio(test_set, wrong_audio_perm(test_set, a.seed)))
 
 # no-audio dummy on the same samples: median training depth per pixel (best constant for L1)
-full_train = BatvisionV2Dataset(cfg, "train.csv")
+full_train = BatvisionV2Dataset(cfg, "train.csv", location_blacklist=seen)
 train_idx = overfit_idx if a.overfit else range(len(full_train))
 train_maps = np.stack([full_train[i][1][0].numpy() for i in train_idx])
 valid = np.where(train_maps > 0, train_maps, np.nan)
 median_map = np.nan_to_num(np.nanmedian(valid, axis=0), nan=np.nanmedian(valid))
-dummy = [compute_errors(test_set[i][1][0].numpy() * MAX_D, median_map * MAX_D) for i in range(len(test_set))]
-m = np.array(dummy).mean(0)
-rows["dummy: median map"] = dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
+for tag, ds in test_sets.items():
+    if a.overfit:
+        ds = test_set
+    dummy = [compute_errors(ds[i][1][0].numpy() * MAX_D, median_map * MAX_D) for i in range(len(ds))]
+    m = np.array(dummy).mean(0)
+    rows[f"dummy: median map{tag}"] = dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
 
 table = pd.DataFrame(rows).T[["rmse", "rel", "log10", "d1", "d2", "d3"]].round(3)
 
