@@ -210,6 +210,6 @@ m = np.array(dummy).mean(0)
 rows["dummy: median map"] = dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
 
 table = pd.DataFrame(rows).T[["rmse", "rel", "log10", "d1", "d2", "d3"]].round(3)
-pd.set_option("display.width", 200)
-print(table)
+
+print(table.to_string())
 table.to_csv(os.path.join(a.out, "test_results.csv"))
