@@ -1,0 +1,283 @@
+"""Train and test the BatVision audio-only U-Net on BatVision V2.
+
+The model, data loader and metrics are imported unchanged from the authors' code:
+Brunetto et al., "The Audio-Visual BatVision Dataset for Research on Sight and Sound" (IROS 2023),
+https://github.com/AmandineBtto/Batvision-Dataset (CC BY-SA 4.0).
+
+What this script adds:
+  * a checkpoint every epoch (model + optimizer), so training can resume after a Kaggle timeout
+  * --channels both / left / right, for the one ear vs two ears question
+  * --overfit N, a quick test that trains and scores on the same N samples
+  * --shuffle_audio at test time: each test sample hears audio recorded in a different location
+  * --holdout LOCATION: the unseen room test. That location is left out of training and validation,
+    and the model is scored only on it (its test rows, and all its rows)
+  * best.pt: weights from the epoch with the best validation d1 (test data never used to choose)
+  * a no-audio dummy score on the same test set, with the same scoring
+  * --mirror_aug: training augmentation, a mirrored room = swapped ears + depth map flipped left-right
+  * --init: start from other weights, e.g. a model trained on BatVision V1 (Berkeley)
+  * --loss log: L1 on log depth, so far surfaces count as much as near ones in relative terms
+  * --tta: also score the average of the normal and the mirrored prediction
+  * --save_preds: save best-epoch test predictions, for seed ensembles (ensemble_bv2.py)
+
+Examples (run in a Kaggle notebook cell, prefix with !):
+  python train_bv2.py --overfit 10 --epochs 100 --batch_size 10 --out runs/overfit10
+  python train_bv2.py --out runs/both_seed0
+  python train_bv2.py --out runs/both_seed0 --test_only --shuffle_audio
+  python train_bv2.py --holdout Attic --epochs 60 --out runs/holdout/Attic
+"""
+import argparse
+import json
+import os
+import random
+import sys
+import time
+import warnings
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pandas as pd
+import soundfile as sf
+import torch
+import torch.nn as nn
+import torchaudio
+from torch.utils.data import DataLoader, Subset
+
+p = argparse.ArgumentParser()
+p.add_argument("--authors_code", default="/kaggle/working/Batvision-Dataset/UNetSoundOnly")
+p.add_argument("--data", default="/kaggle/working/data/BatvisionV2")
+p.add_argument("--out", default="/kaggle/working/runs/both_seed0")
+p.add_argument("--epochs", type=int, default=80)
+p.add_argument("--batch_size", type=int, default=256)
+p.add_argument("--lr", type=float, default=0.002)
+p.add_argument("--seed", type=int, default=0)
+p.add_argument("--channels", default="both", choices=["both", "left", "right"])
+p.add_argument("--overfit", type=int, default=0, help="train and score on this many train samples only")
+p.add_argument("--workers", type=int, default=4)
+p.add_argument("--test_only", action="store_true", help="skip training, score the saved model on test")
+p.add_argument("--dataset", default="bv2", choices=["bv2", "bv1"], help="bv1 = BatVision V1 (Berkeley), authors' BV1 settings: max depth 12 m, full audio clip")
+p.add_argument("--max_minutes", type=float, default=0, help="stop training after the epoch that passes this many minutes (0 = no limit)")
+p.add_argument("--holdout", default="", help="location left out of training and validation, used only for testing")
+p.add_argument("--mirror_aug", action="store_true", help="training: with prob 0.5 swap left/right audio and flip the depth map left-right (both ears only)")
+p.add_argument("--loss", default="l1", choices=["l1", "log"], help="l1 = authors' masked L1 on depth; log = masked L1 on log depth (relative error, matches d1)")
+p.add_argument("--init", default="", help="start from these weights (e.g. a BatVision V1 best.pt) instead of random")
+p.add_argument("--tta", action="store_true", help="test: also score the average of the normal and the mirrored prediction (both ears only)")
+p.add_argument("--save_preds", action="store_true", help="save best-epoch test predictions (for seed ensembles)")
+p.add_argument("--shuffle_audio", action="store_true", help="at test time, give each sample the audio of a sample from another location")
+a = p.parse_args()
+warnings.filterwarnings("ignore", message="All-NaN slice")
+
+# Newer torchaudio versions need an extra package to read .wav files.
+# soundfile gives the same float32 values in [-1, 1], so we use it instead.
+def _sf_load(path):
+    w, sr = sf.read(path, dtype="float32", always_2d=True)
+    return torch.from_numpy(np.ascontiguousarray(w.T)), sr
+torchaudio.load = _sf_load
+
+sys.path.insert(0, a.authors_code)
+from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
+from dataloader.BatvisionV1_Dataset import BatvisionV1Dataset  # noqa: E402
+from models.unetbaseline_model import define_G  # noqa: E402
+from utils_criterion import compute_errors  # noqa: E402
+
+MAX_D = 12.0 if a.dataset == "bv1" else 30.0
+assert not (a.dataset == "bv1" and (a.holdout or a.shuffle_audio)), "--holdout and --shuffle_audio are for bv2 only"
+
+
+def BatvisionV2Dataset(cfg, f, location_blacklist=None, _V2=BatvisionV2Dataset):  # same call for both datasets
+    return BatvisionV1Dataset(cfg, f) if a.dataset == "bv1" else _V2(cfg, f, location_blacklist=location_blacklist)
+cfg = NS(dataset=NS(dataset_dir=a.data, audio_format="spectrogram", preprocess="resize",
+                    depth_norm=True, images_size=256, max_depth=MAX_D))
+
+random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
+os.makedirs(a.out, exist_ok=True)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+n_gpu = torch.cuda.device_count()
+print(f"device: {device}, GPUs: {n_gpu}, dataset: {a.dataset}, max depth {MAX_D} m, channels: {a.channels}, seed: {a.seed}")
+
+ALL_LOCS = sorted(d for d in os.listdir(a.data) if os.path.isdir(os.path.join(a.data, d))) if a.dataset == "bv2" else []
+if a.holdout:
+    assert a.holdout in ALL_LOCS, f"--holdout must be one of {ALL_LOCS}"
+seen = [a.holdout] if a.holdout else None                       # rooms to hide from training
+unseen = [L for L in ALL_LOCS if L != a.holdout] if a.holdout else None  # rooms to hide from testing
+train_set = BatvisionV2Dataset(cfg, "train.csv", location_blacklist=seen)
+val_set = BatvisionV2Dataset(cfg, "val.csv", location_blacklist=seen)
+test_set = BatvisionV2Dataset(cfg, "test.csv", location_blacklist=unseen)
+test_sets = {"": test_set}
+if a.holdout:  # the unseen room: its test rows (to compare with the normal model) and all its rows
+    test_sets = {f", unseen room {a.holdout}, test rows": test_set,
+                 f", unseen room {a.holdout}, all rows": torch.utils.data.ConcatDataset(
+                     [BatvisionV2Dataset(cfg, f, location_blacklist=unseen) for f in ("train.csv", "val.csv", "test.csv")])}
+# --overfit: N samples spread evenly over the whole training set (all rooms), not N neighbours
+overfit_idx = (np.linspace(0, len(train_set) - 1, a.overfit).astype(int).tolist() if a.overfit else None)
+if a.overfit:
+    idx = overfit_idx
+    train_set = Subset(train_set, idx)
+    val_set = test_set = Subset(BatvisionV2Dataset(cfg, "train.csv"), idx)
+print(f"samples: train {len(train_set)}, val {len(val_set)}, " + ", ".join(f"test{k} {len(v)}" for k, v in test_sets.items()))
+
+pick = {"both": [0, 1], "left": [0], "right": [1]}[a.channels]
+in_ch = len(pick)
+net = define_G(cfg, input_nc=in_ch, output_nc=1, ngf=64, netG="unet_256", norm="batch",
+               use_dropout=False, init_type="normal", init_gain=0.02,
+               gpu_ids=list(range(n_gpu)))
+net = net.to(device)
+core = net.module if isinstance(net, nn.DataParallel) else net
+if a.init:
+    ik = torch.load(a.init, map_location=device)
+    core.load_state_dict(ik["model"])
+    print(f"initialised from {a.init} (its epoch {ik.get('epoch')})")
+assert not ((a.mirror_aug or a.tta) and a.channels != "both"), "--mirror_aug and --tta need both ears"
+opt = torch.optim.AdamW(net.parameters(), lr=a.lr)
+l1 = nn.L1Loss()
+
+
+def loader(ds, shuffle):
+    g = torch.Generator(); g.manual_seed(a.seed)
+    return DataLoader(ds, batch_size=a.batch_size, shuffle=shuffle, num_workers=a.workers,
+                      generator=g, pin_memory=(device == "cuda"))
+
+
+def evaluate(ds, tta=False, keep=None):
+    """Authors' metrics: per image on depth in metres, pixels with true depth 0 skipped, then averaged.
+    tta: average the normal prediction with the prediction for mirrored audio, flipped back."""
+    net.eval()
+    errs = []
+    with torch.no_grad():
+        for audio, gt in loader(ds, shuffle=False):
+            x = audio[:, pick].to(device)
+            pred = net(x)
+            if tta:
+                pred = 0.5 * (pred + torch.flip(net(x[:, [1, 0]]), dims=[-1]))
+            pred = pred.cpu().numpy()
+            if keep is not None:
+                keep.append(pred.astype(np.float16))
+            gt = gt.numpy()
+            for i in range(gt.shape[0]):
+                errs.append(compute_errors(gt[i] * MAX_D, pred[i] * MAX_D))
+    m = np.array(errs).mean(0)
+    return dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
+
+
+def locations(ds):
+    """Location name of every sample, e.g. 'Attic'."""
+    if isinstance(ds, Subset):
+        return locations(ds.dataset)[ds.indices]
+    return ds.instances["audio path"].str.split("/").str[0].values
+
+
+class SwapAudio(torch.utils.data.Dataset):
+    """Sample i keeps its own depth map but gets the audio of sample perm[i]."""
+    def __init__(self, ds, perm):
+        self.ds, self.perm = ds, perm
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        return self.ds[self.perm[i]][0], self.ds[i][1]
+
+
+def wrong_audio_perm(ds, seed):
+    """For each sample, a random sample recorded in a DIFFERENT location (any other sample if only one)."""
+    rng = np.random.default_rng(seed)
+    loc = locations(ds)
+    perm = []
+    for i in range(len(loc)):
+        choices = np.flatnonzero(loc != loc[i])
+        if len(choices) == 0:
+            choices = np.array([j for j in range(len(loc)) if j != i])
+        perm.append(int(rng.choice(choices)))
+    return perm
+
+
+ckpt_path = os.path.join(a.out, "last.pt")
+best_path = os.path.join(a.out, "best.pt")  # weights from the epoch with the highest validation d1
+hist_path = os.path.join(a.out, "history.json")
+start, history = 1, []
+if os.path.exists(ckpt_path):
+    ck = torch.load(ckpt_path, map_location=device)
+    core.load_state_dict(ck["model"]); opt.load_state_dict(ck["optimizer"])
+    start, history = ck["epoch"] + 1, ck["history"]
+    print(f"resumed from epoch {ck['epoch']}")
+best_d1 = max([h["val_d1"] for h in history], default=-1.0)
+
+if not a.test_only:
+    with open(os.path.join(a.out, "settings.json"), "w") as f:
+        json.dump(vars(a), f, indent=2)
+    t_start = time.time()
+    for epoch in range(start, a.epochs + 1):
+        net.train()
+        t0, losses = time.time(), []
+        for audio, gt in loader(train_set, shuffle=True):
+            audio, gt = audio[:, pick].to(device), gt.to(device)
+            if a.mirror_aug:  # mirrored room = swapped ears + flipped depth (confirmed by the ear swap probe)
+                m = torch.rand(audio.shape[0], device=device) < 0.5
+                audio[m] = audio[m][:, [1, 0]]
+                gt[m] = torch.flip(gt[m], dims=[-1])
+            opt.zero_grad()
+            pred = net(audio)
+            mask = gt != 0
+            if a.loss == "log":  # relative error: 1 m off at 2 m costs as much as 5 m off at 10 m
+                loss = l1(torch.log(pred[mask].clamp(min=1e-4)), torch.log(gt[mask]))
+            else:
+                loss = l1(pred[mask], gt[mask])  # same masked L1 loss as the authors
+            loss.backward()
+            opt.step()
+            losses.append(loss.item())
+        val = evaluate(val_set)
+        row = dict(epoch=epoch, train_loss=float(np.mean(losses)), seconds=round(time.time() - t0, 1),
+                   **{f"val_{k}": float(v) for k, v in val.items()})
+        history.append(row)
+        print(f"epoch {epoch:3d}  loss {row['train_loss']:.4f}  val rmse {val['rmse']:.3f}  "
+              f"rel {val['rel']:.3f}  d1 {val['d1']:.3f}  ({row['seconds']}s)", flush=True)
+        torch.save(dict(model=core.state_dict(), optimizer=opt.state_dict(), epoch=epoch,
+                        history=history), ckpt_path + ".tmp")
+        os.replace(ckpt_path + ".tmp", ckpt_path)  # never leaves a half-written checkpoint
+        if val["d1"] > best_d1:  # model choice uses validation data only, never test
+            best_d1 = val["d1"]
+            torch.save(dict(model=core.state_dict(), epoch=epoch, val={k: float(v) for k, v in val.items()}), best_path + ".tmp")
+            os.replace(best_path + ".tmp", best_path)
+        with open(hist_path, "w") as f:
+            json.dump(history, f, indent=1)
+        if a.max_minutes and (time.time() - t_start) / 60 > a.max_minutes:
+            print(f"time limit of {a.max_minutes} min reached after epoch {epoch}, stopping training", flush=True)
+            break
+
+# ---- final scores on test ----
+rows = {}
+name = f"U-Net ({a.channels})"
+for tag, ds in test_sets.items():
+    rows[f"{name}, last epoch{tag}"] = evaluate(ds)
+if os.path.exists(best_path):
+    bk = torch.load(best_path, map_location=device)
+    core.load_state_dict(bk["model"])
+    name = f"{name}, best val epoch {bk['epoch']}"
+    for tag, ds in test_sets.items():
+        keep = [] if a.save_preds else None
+        rows[f"{name}{tag}"] = evaluate(ds, keep=keep)
+        if keep is not None:
+            np.save(os.path.join(a.out, f"test_preds{tag.replace(' ', '_').replace(',', '')}.npy"), np.concatenate(keep))
+        if a.tta:
+            rows[f"{name}{tag}, mirror TTA"] = evaluate(ds, tta=True)
+if a.shuffle_audio and not a.holdout:  # same weights as the row above, but every sample hears audio from another location
+    rows[f"{name}, wrong audio"] = evaluate(SwapAudio(test_set, wrong_audio_perm(test_set, a.seed)))
+
+# no-audio dummy on the same samples: median training depth per pixel (best constant for L1)
+full_train = BatvisionV2Dataset(cfg, "train.csv", location_blacklist=seen)
+train_idx = overfit_idx if a.overfit else range(len(full_train))
+if len(train_idx) > 5000:  # BV1: a random 5,000 training maps give the same median and fit in memory
+    train_idx = np.random.default_rng(0).choice(len(full_train), 5000, replace=False)
+train_maps = np.stack([full_train[i][1][0].numpy() for i in train_idx])
+valid = np.where(train_maps > 0, train_maps, np.nan)
+median_map = np.nan_to_num(np.nanmedian(valid, axis=0), nan=np.nanmedian(valid))
+for tag, ds in test_sets.items():
+    if a.overfit:
+        ds = test_set
+    dummy = [compute_errors(ds[i][1][0].numpy() * MAX_D, median_map * MAX_D) for i in range(len(ds))]
+    m = np.array(dummy).mean(0)
+    rows[f"dummy: median map{tag}"] = dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
+
+table = pd.DataFrame(rows).T[["rmse", "rel", "log10", "d1", "d2", "d3"]].round(3)
+
+print(table.to_string())
+table.to_csv(os.path.join(a.out, "test_results.csv"))
