@@ -49,6 +49,8 @@ p.add_argument("--channels", default="both", choices=["both", "left", "right"])
 p.add_argument("--overfit", type=int, default=0, help="train and score on this many train samples only")
 p.add_argument("--workers", type=int, default=4)
 p.add_argument("--test_only", action="store_true", help="skip training, score the saved model on test")
+p.add_argument("--dataset", default="bv2", choices=["bv2", "bv1"], help="bv1 = BatVision V1 (Berkeley), authors' BV1 settings: max depth 12 m, full audio clip")
+p.add_argument("--max_minutes", type=float, default=0, help="stop training after the epoch that passes this many minutes (0 = no limit)")
 p.add_argument("--holdout", default="", help="location left out of training and validation, used only for testing")
 p.add_argument("--shuffle_audio", action="store_true", help="at test time, give each sample the audio of a sample from another location")
 a = p.parse_args()
@@ -63,10 +65,16 @@ torchaudio.load = _sf_load
 
 sys.path.insert(0, a.authors_code)
 from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
+from dataloader.BatvisionV1_Dataset import BatvisionV1Dataset  # noqa: E402
 from models.unetbaseline_model import define_G  # noqa: E402
 from utils_criterion import compute_errors  # noqa: E402
 
-MAX_D = 30.0
+MAX_D = 12.0 if a.dataset == "bv1" else 30.0
+assert not (a.dataset == "bv1" and (a.holdout or a.shuffle_audio)), "--holdout and --shuffle_audio are for bv2 only"
+
+
+def BatvisionV2Dataset(cfg, f, location_blacklist=None, _V2=BatvisionV2Dataset):  # same call for both datasets
+    return BatvisionV1Dataset(cfg, f) if a.dataset == "bv1" else _V2(cfg, f, location_blacklist=location_blacklist)
 cfg = NS(dataset=NS(dataset_dir=a.data, audio_format="spectrogram", preprocess="resize",
                     depth_norm=True, images_size=256, max_depth=MAX_D))
 
@@ -74,9 +82,9 @@ random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
 os.makedirs(a.out, exist_ok=True)
 device = "cuda" if torch.cuda.is_available() else "cpu"
 n_gpu = torch.cuda.device_count()
-print(f"device: {device}, GPUs: {n_gpu}, channels: {a.channels}, seed: {a.seed}")
+print(f"device: {device}, GPUs: {n_gpu}, dataset: {a.dataset}, max depth {MAX_D} m, channels: {a.channels}, seed: {a.seed}")
 
-ALL_LOCS = sorted(d for d in os.listdir(a.data) if os.path.isdir(os.path.join(a.data, d)))
+ALL_LOCS = sorted(d for d in os.listdir(a.data) if os.path.isdir(os.path.join(a.data, d))) if a.dataset == "bv2" else []
 if a.holdout:
     assert a.holdout in ALL_LOCS, f"--holdout must be one of {ALL_LOCS}"
 seen = [a.holdout] if a.holdout else None                       # rooms to hide from training
@@ -174,6 +182,7 @@ best_d1 = max([h["val_d1"] for h in history], default=-1.0)
 if not a.test_only:
     with open(os.path.join(a.out, "settings.json"), "w") as f:
         json.dump(vars(a), f, indent=2)
+    t_start = time.time()
     for epoch in range(start, a.epochs + 1):
         net.train()
         t0, losses = time.time(), []
@@ -200,6 +209,9 @@ if not a.test_only:
             os.replace(best_path + ".tmp", best_path)
         with open(hist_path, "w") as f:
             json.dump(history, f, indent=1)
+        if a.max_minutes and (time.time() - t_start) / 60 > a.max_minutes:
+            print(f"time limit of {a.max_minutes} min reached after epoch {epoch}, stopping training", flush=True)
+            break
 
 # ---- final scores on test ----
 rows = {}
@@ -218,6 +230,8 @@ if a.shuffle_audio and not a.holdout:  # same weights as the row above, but ever
 # no-audio dummy on the same samples: median training depth per pixel (best constant for L1)
 full_train = BatvisionV2Dataset(cfg, "train.csv", location_blacklist=seen)
 train_idx = overfit_idx if a.overfit else range(len(full_train))
+if len(train_idx) > 5000:  # BV1: a random 5,000 training maps give the same median and fit in memory
+    train_idx = np.random.default_rng(0).choice(len(full_train), 5000, replace=False)
 train_maps = np.stack([full_train[i][1][0].numpy() for i in train_idx])
 valid = np.where(train_maps > 0, train_maps, np.nan)
 median_map = np.nan_to_num(np.nanmedian(valid, axis=0), nan=np.nanmedian(valid))
