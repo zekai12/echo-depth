@@ -13,6 +13,11 @@ What this script adds:
     and the model is scored only on it (its test rows, and all its rows)
   * best.pt: weights from the epoch with the best validation d1 (test data never used to choose)
   * a no-audio dummy score on the same test set, with the same scoring
+  * --mirror_aug: training augmentation, a mirrored room = swapped ears + depth map flipped left-right
+  * --init: start from other weights, e.g. a model trained on BatVision V1 (Berkeley)
+  * --loss log: L1 on log depth, so far surfaces count as much as near ones in relative terms
+  * --tta: also score the average of the normal and the mirrored prediction
+  * --save_preds: save best-epoch test predictions, for seed ensembles (ensemble_bv2.py)
 
 Examples (run in a Kaggle notebook cell, prefix with !):
   python train_bv2.py --overfit 10 --epochs 100 --batch_size 10 --out runs/overfit10
@@ -52,6 +57,11 @@ p.add_argument("--test_only", action="store_true", help="skip training, score th
 p.add_argument("--dataset", default="bv2", choices=["bv2", "bv1"], help="bv1 = BatVision V1 (Berkeley), authors' BV1 settings: max depth 12 m, full audio clip")
 p.add_argument("--max_minutes", type=float, default=0, help="stop training after the epoch that passes this many minutes (0 = no limit)")
 p.add_argument("--holdout", default="", help="location left out of training and validation, used only for testing")
+p.add_argument("--mirror_aug", action="store_true", help="training: with prob 0.5 swap left/right audio and flip the depth map left-right (both ears only)")
+p.add_argument("--loss", default="l1", choices=["l1", "log"], help="l1 = authors' masked L1 on depth; log = masked L1 on log depth (relative error, matches d1)")
+p.add_argument("--init", default="", help="start from these weights (e.g. a BatVision V1 best.pt) instead of random")
+p.add_argument("--tta", action="store_true", help="test: also score the average of the normal and the mirrored prediction (both ears only)")
+p.add_argument("--save_preds", action="store_true", help="save best-epoch test predictions (for seed ensembles)")
 p.add_argument("--shuffle_audio", action="store_true", help="at test time, give each sample the audio of a sample from another location")
 a = p.parse_args()
 warnings.filterwarnings("ignore", message="All-NaN slice")
@@ -112,6 +122,11 @@ net = define_G(cfg, input_nc=in_ch, output_nc=1, ngf=64, netG="unet_256", norm="
                gpu_ids=list(range(n_gpu)))
 net = net.to(device)
 core = net.module if isinstance(net, nn.DataParallel) else net
+if a.init:
+    ik = torch.load(a.init, map_location=device)
+    core.load_state_dict(ik["model"])
+    print(f"initialised from {a.init} (its epoch {ik.get('epoch')})")
+assert not ((a.mirror_aug or a.tta) and a.channels != "both"), "--mirror_aug and --tta need both ears"
 opt = torch.optim.AdamW(net.parameters(), lr=a.lr)
 l1 = nn.L1Loss()
 
@@ -122,13 +137,20 @@ def loader(ds, shuffle):
                       generator=g, pin_memory=(device == "cuda"))
 
 
-def evaluate(ds):
-    """Authors' metrics: per image on depth in metres, pixels with true depth 0 skipped, then averaged."""
+def evaluate(ds, tta=False, keep=None):
+    """Authors' metrics: per image on depth in metres, pixels with true depth 0 skipped, then averaged.
+    tta: average the normal prediction with the prediction for mirrored audio, flipped back."""
     net.eval()
     errs = []
     with torch.no_grad():
         for audio, gt in loader(ds, shuffle=False):
-            pred = net(audio[:, pick].to(device)).cpu().numpy()
+            x = audio[:, pick].to(device)
+            pred = net(x)
+            if tta:
+                pred = 0.5 * (pred + torch.flip(net(x[:, [1, 0]]), dims=[-1]))
+            pred = pred.cpu().numpy()
+            if keep is not None:
+                keep.append(pred.astype(np.float16))
             gt = gt.numpy()
             for i in range(gt.shape[0]):
                 errs.append(compute_errors(gt[i] * MAX_D, pred[i] * MAX_D))
@@ -188,9 +210,17 @@ if not a.test_only:
         t0, losses = time.time(), []
         for audio, gt in loader(train_set, shuffle=True):
             audio, gt = audio[:, pick].to(device), gt.to(device)
+            if a.mirror_aug:  # mirrored room = swapped ears + flipped depth (confirmed by the ear swap probe)
+                m = torch.rand(audio.shape[0], device=device) < 0.5
+                audio[m] = audio[m][:, [1, 0]]
+                gt[m] = torch.flip(gt[m], dims=[-1])
             opt.zero_grad()
             pred = net(audio)
-            loss = l1(pred[gt != 0], gt[gt != 0])  # same masked L1 loss as the authors
+            mask = gt != 0
+            if a.loss == "log":  # relative error: 1 m off at 2 m costs as much as 5 m off at 10 m
+                loss = l1(torch.log(pred[mask].clamp(min=1e-4)), torch.log(gt[mask]))
+            else:
+                loss = l1(pred[mask], gt[mask])  # same masked L1 loss as the authors
             loss.backward()
             opt.step()
             losses.append(loss.item())
@@ -223,7 +253,12 @@ if os.path.exists(best_path):
     core.load_state_dict(bk["model"])
     name = f"{name}, best val epoch {bk['epoch']}"
     for tag, ds in test_sets.items():
-        rows[f"{name}{tag}"] = evaluate(ds)
+        keep = [] if a.save_preds else None
+        rows[f"{name}{tag}"] = evaluate(ds, keep=keep)
+        if keep is not None:
+            np.save(os.path.join(a.out, f"test_preds{tag.replace(' ', '_').replace(',', '')}.npy"), np.concatenate(keep))
+        if a.tta:
+            rows[f"{name}{tag}, mirror TTA"] = evaluate(ds, tta=True)
 if a.shuffle_audio and not a.holdout:  # same weights as the row above, but every sample hears audio from another location
     rows[f"{name}, wrong audio"] = evaluate(SwapAudio(test_set, wrong_audio_perm(test_set, a.seed)))
 
