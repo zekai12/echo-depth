@@ -57,14 +57,14 @@ if a.expect_d1:
     assert abs(d1_all - a.expect_d1) < 0.002, f"d1 {d1_all:.3f} differs from expected {a.expect_d1}: sample order mismatch, stopping"
     print("sample order check passed")
 
-cam_cols = [c for c in inst.columns if "camera" in c.lower() or "rgb" in c.lower() or "image" in c.lower()]
-print("csv columns:", list(inst.columns), "| camera columns found:", cam_cols)
+has_cam = "camera path" in inst.columns and "camera file name" in inst.columns
+print("csv columns:", list(inst.columns), "| camera path columns found:", has_cam)
 
 
 def photo_path(i):
     r = inst.iloc[i]
-    if len(cam_cols) >= 2:
-        return os.path.join(a.data, r[cam_cols[0]], r[cam_cols[1]])
+    if has_cam:
+        return os.path.join(a.data, str(r["camera path"]), str(r["camera file name"]))
     stem = os.path.splitext(r["depth file name"])[0].replace("depth", "camera")
     loc = r["depth path"].split("/")[0]
     hits = glob.glob(os.path.join(a.data, loc, "camera", stem + ".*"))
