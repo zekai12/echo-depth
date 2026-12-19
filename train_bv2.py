@@ -16,6 +16,8 @@ What this script adds:
   * --mirror_aug: training augmentation, a mirrored room = swapped ears + depth map flipped left-right
   * --init: start from other weights, e.g. a model trained on BatVision V1 (Berkeley)
   * --loss log: L1 on log depth, so far surfaces count as much as near ones in relative terms
+  * --add_bv1: joint training, Paris plus Berkeley converted to the Paris format (aligned audio timing,
+    same audio length and spectrogram, depth in metres with the Paris scale; Berkeley pixels at its 12 m cap are ignored)
   * --tta: also score the average of the normal and the mirrored prediction
   * --save_preds: save best-epoch test predictions, for seed ensembles (ensemble_bv2.py)
 
@@ -59,6 +61,9 @@ p.add_argument("--max_minutes", type=float, default=0, help="stop training after
 p.add_argument("--holdout", default="", help="location left out of training and validation, used only for testing")
 p.add_argument("--mirror_aug", action="store_true", help="training: with prob 0.5 swap left/right audio and flip the depth map left-right (both ears only)")
 p.add_argument("--loss", default="l1", choices=["l1", "log"], help="l1 = authors' masked L1 on depth; log = masked L1 on log depth (relative error, matches d1)")
+p.add_argument("--add_bv1", default="", help="also train on BatVision V1 (Berkeley) data from this folder, converted to the Paris format")
+p.add_argument("--bv1_ratio", type=float, default=1.0, help="Berkeley samples per Paris training sample in each epoch (a new random draw every epoch)")
+p.add_argument("--bv1_shift", type=int, default=634, help="drop this many samples from the start of Berkeley audio so the direct sound lines up with Paris (measured by cross_bv1_bv2.py)")
 p.add_argument("--init", default="", help="start from these weights (e.g. a BatVision V1 best.pt) instead of random")
 p.add_argument("--tta", action="store_true", help="test: also score the average of the normal and the mirrored prediction (both ears only)")
 p.add_argument("--save_preds", action="store_true", help="save best-epoch test predictions (for seed ensembles)")
@@ -190,6 +195,43 @@ def wrong_audio_perm(ds, seed):
     return perm
 
 
+class BV1asParis(torch.utils.data.Dataset):
+    """Berkeley samples made to look like Paris samples (assumes both were recorded at 44.1 kHz).
+    Audio: drop the first bv1_shift samples (direct sound then arrives when it does in Paris), keep the Paris clip
+    length (2 x 30 m / 340 m/s), pad with silence where Berkeley clips end; same spectrogram as the Paris loader.
+    Depth: metres / 30 (Paris scale); pixels at Berkeley's 12 m cap are set to 0, so the masked loss ignores them."""
+    def __init__(self, root, csv):
+        import pandas as _pd
+        from dataloader.utils_dataset import get_transform
+        self.root, self.rows = root, _pd.read_csv(os.path.join(root, csv))
+        self.n = int((2 * 30.0 / 340) * 44100)
+        self.spec = torchaudio.transforms.Spectrogram(n_fft=512, win_length=64, hop_length=16, power=1.0)
+        self.tf = get_transform(cfg, convert=False)
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        r = self.rows.iloc[i]
+        w = np.stack([np.load(os.path.join(self.root, r[c])).astype(np.float32)
+                      for c in ("audio path left", "audio path right")])[:, a.bv1_shift:a.bv1_shift + self.n]
+        if w.shape[1] < self.n:
+            w = np.pad(w, ((0, 0), (0, self.n - w.shape[1])))
+        audio = self.tf(self.spec(torch.from_numpy(np.ascontiguousarray(w))))
+        d = np.nan_to_num(np.load(os.path.join(self.root, r["depth path"])).astype(np.float32)) / 1000
+        d[(d < 0) | (d >= 11.99)] = 0.0
+        d = torch.from_numpy(d)[None]
+        if d.shape[-1] != 256:
+            d = torch.nn.functional.interpolate(d[None], size=(256, 256), mode="bilinear", align_corners=False)[0]
+        return audio, d / MAX_D
+
+
+bv1_train = None
+if a.add_bv1:
+    assert a.dataset == "bv2" and not a.holdout, "--add_bv1 is for Paris training"
+    bv1_train = BV1asParis(a.add_bv1, "train.csv")
+    print(f"joint training: Berkeley train {len(bv1_train)} samples, {a.bv1_ratio:g} per Paris sample each epoch")
+
 ckpt_path = os.path.join(a.out, "last.pt")
 best_path = os.path.join(a.out, "best.pt")  # weights from the epoch with the highest validation d1
 hist_path = os.path.join(a.out, "history.json")
@@ -208,7 +250,12 @@ if not a.test_only:
     for epoch in range(start, a.epochs + 1):
         net.train()
         t0, losses = time.time(), []
-        for audio, gt in loader(train_set, shuffle=True):
+        epoch_set = train_set
+        if bv1_train is not None:  # a fresh random Berkeley draw each epoch
+            k = min(len(bv1_train), int(a.bv1_ratio * len(train_set)))
+            pick_b = np.random.default_rng(a.seed * 1000 + epoch).choice(len(bv1_train), k, replace=False)
+            epoch_set = torch.utils.data.ConcatDataset([train_set, Subset(bv1_train, pick_b.tolist())])
+        for audio, gt in loader(epoch_set, shuffle=True):
             audio, gt = audio[:, pick].to(device), gt.to(device)
             if a.mirror_aug:  # mirrored room = swapped ears + flipped depth (confirmed by the ear swap probe)
                 m = torch.rand(audio.shape[0], device=device) < 0.5
