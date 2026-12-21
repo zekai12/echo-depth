@@ -20,6 +20,11 @@ What this script adds:
     same audio length and spectrogram, depth in metres with the Paris scale; Berkeley pixels at its 12 m cap are ignored)
   * --grad_w W: add W x an edge loss: masked L1 between the spatial gradients of predicted and true depth,
     at 4 scales (every 1, 2, 4, 8 pixels), to fight the blur at object outlines (gradient matching as in MegaDepth)
+  * --feats: audio input. mag = authors' magnitude spectrogram (default); logmag = log magnitude, standardised
+    (weak late echoes from far walls are no longer tiny next to the direct sound); logmag_ipd = logmag plus
+    2 channels of interaural phase difference (cos and sin), which carry the left/right time difference
+  * --ema D: score and keep an exponential moving average of the weights (decay D per step), smoother than any one epoch
+  * --cosine: learning rate falls along a cosine curve to 1% of --lr by the last epoch
   * --tta: also score the average of the normal and the mirrored prediction
   * --save_preds: save best-epoch test predictions, for seed ensembles (ensemble_bv2.py)
 
@@ -64,6 +69,9 @@ p.add_argument("--holdout", default="", help="location left out of training and 
 p.add_argument("--mirror_aug", action="store_true", help="training: with prob 0.5 swap left/right audio and flip the depth map left-right (both ears only)")
 p.add_argument("--loss", default="l1", choices=["l1", "log"], help="l1 = authors' masked L1 on depth; log = masked L1 on log depth (relative error, matches d1)")
 p.add_argument("--grad_w", type=float, default=0.0, help="weight of the multi-scale gradient (edge) loss added to the depth loss (0 = off)")
+p.add_argument("--feats", default="mag", choices=["mag", "logmag", "logmag_ipd"], help="audio input features (Paris only); mag = authors' spectrogram")
+p.add_argument("--ema", type=float, default=0.0, help="decay per step of an exponential moving average of the weights (0 = off), used for validation, best.pt and test")
+p.add_argument("--cosine", action="store_true", help="cosine learning rate decay to 1%% of --lr at the last epoch")
 p.add_argument("--add_bv1", default="", help="also train on BatVision V1 (Berkeley) data from this folder, converted to the Paris format")
 p.add_argument("--bv1_ratio", type=float, default=1.0, help="Berkeley samples per Paris training sample in each epoch (a new random draw every epoch)")
 p.add_argument("--bv1_shift", type=int, default=634, help="drop this many samples from the start of Berkeley audio so the direct sound lines up with Paris (measured by cross_bv1_bv2.py)")
@@ -91,8 +99,59 @@ MAX_D = 12.0 if a.dataset == "bv1" else 30.0
 assert not (a.dataset == "bv1" and (a.holdout or a.shuffle_audio)), "--holdout and --shuffle_audio are for bv2 only"
 
 
+class AudioFeats(torch.utils.data.Dataset):
+    """Paris samples with other audio features. Same rows, same depth processing and same STFT settings
+    (n_fft 512, window 64, hop 16, audio cut at 2 x 30 m / 340 m/s) as the authors' loader; then resized to 256 x 256.
+    logmag: log(magnitude + 1e-4), standardised with fixed numbers from training samples.
+    logmag_ipd: adds cos and sin of the left-right phase difference per time-frequency bin."""
+    def __init__(self, base, kind, stats=None):
+        from dataloader.utils_dataset import get_transform
+        self.base, self.kind, self.stats = base, kind, stats
+        self.instances, self.root = base.instances, base.root_dir
+        self.n = int((2 * MAX_D / 340) * 44100)
+        self.win = torch.hann_window(64)
+        self.tf = get_transform(cfg, convert=False)
+        self.dtf = get_transform(cfg, convert=True, depth_norm=True)
+
+    def __len__(self):
+        return len(self.instances)
+
+    def __getitem__(self, i):
+        r = self.instances.iloc[i]
+        d = np.load(os.path.join(self.root, r["depth path"], r["depth file name"])).astype(np.float32) / 1000
+        d[d > MAX_D] = MAX_D
+        w, sr = torchaudio.load(os.path.join(self.root, r["audio path"], r["audio file name"]))
+        X = torch.stft(w[:, :self.n], n_fft=512, win_length=64, hop_length=16, window=self.win,
+                       center=True, pad_mode="reflect", return_complex=True)
+        mag = X.abs()
+        if self.kind == "mag":
+            f = mag
+        else:
+            f = torch.log(mag + 1e-4)
+            if self.stats is not None:
+                f = (f - self.stats[0]) / self.stats[1]
+            if self.kind == "logmag_ipd":
+                c = X[0] * X[1].conj()
+                c = c / (X[0].abs() * X[1].abs() + 1e-8)
+                f = torch.cat([f, c.real[None], c.imag[None]])
+        return self.tf(f), self.dtf(d)
+
+
+FEAT_STATS = []
+
+
 def BatvisionV2Dataset(cfg, f, location_blacklist=None, _V2=BatvisionV2Dataset):  # same call for both datasets
-    return BatvisionV1Dataset(cfg, f) if a.dataset == "bv1" else _V2(cfg, f, location_blacklist=location_blacklist)
+    if a.dataset == "bv1":
+        return BatvisionV1Dataset(cfg, f)
+    ds = _V2(cfg, f, location_blacklist=location_blacklist)
+    if a.feats == "mag":
+        return ds
+    if not FEAT_STATS:  # fixed standardisation numbers from 64 training samples spread over all rooms
+        raw = AudioFeats(_V2(cfg, "train.csv"), "logmag")
+        x = torch.stack([raw[int(j)][0] for j in np.linspace(0, len(raw) - 1, 64)])
+        FEAT_STATS.extend([float(x.mean()), float(x.std())])
+        print(f"log magnitude standardisation: mean {FEAT_STATS[0]:.3f}, sd {FEAT_STATS[1]:.3f}")
+    return AudioFeats(ds, a.feats, FEAT_STATS)
 cfg = NS(dataset=NS(dataset_dir=a.data, audio_format="spectrogram", preprocess="resize",
                     depth_norm=True, images_size=256, max_depth=MAX_D))
 
@@ -124,6 +183,17 @@ if a.overfit:
 print(f"samples: train {len(train_set)}, val {len(val_set)}, " + ", ".join(f"test{k} {len(v)}" for k, v in test_sets.items()))
 
 pick = {"both": [0, 1], "left": [0], "right": [1]}[a.channels]
+assert a.feats == "mag" or a.dataset == "bv2", "--feats is for Paris (bv2)"
+if a.feats == "logmag_ipd":
+    assert a.channels == "both", "phase difference needs both ears"
+    pick = [0, 1, 2, 3]
+
+
+def mirror(x):
+    """Mirrored room: swap the ears. The phase difference (left x conj right) turns into its conjugate: sin flips sign."""
+    if x.shape[1] == 4:
+        return torch.cat([x[:, [1, 0, 2]], -x[:, 3:4]], dim=1)
+    return x[:, [1, 0]]
 in_ch = len(pick)
 net = define_G(cfg, input_nc=in_ch, output_nc=1, ngf=64, netG="unet_256", norm="batch",
                use_dropout=False, init_type="normal", init_gain=0.02,
@@ -136,6 +206,21 @@ if a.init:
     print(f"initialised from {a.init} (its epoch {ik.get('epoch')})")
 assert not ((a.mirror_aug or a.tta) and a.channels != "both"), "--mirror_aug and --tta need both ears"
 opt = torch.optim.AdamW(net.parameters(), lr=a.lr)
+sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.01) if a.cosine else None
+ema_net = None
+if a.ema:
+    import copy
+    ema_net = copy.deepcopy(net)
+ema_core = (ema_net.module if isinstance(ema_net, nn.DataParallel) else ema_net) if a.ema else None
+
+
+def ema_update():
+    with torch.no_grad():
+        for pe, p in zip(ema_core.state_dict().values(), core.state_dict().values()):
+            if pe.dtype.is_floating_point:
+                pe.mul_(a.ema).add_(p.detach(), alpha=1 - a.ema)
+            else:
+                pe.copy_(p)
 l1 = nn.L1Loss()
 
 
@@ -157,17 +242,18 @@ def loader(ds, shuffle):
                       generator=g, pin_memory=(device == "cuda"))
 
 
-def evaluate(ds, tta=False, keep=None):
+def evaluate(ds, tta=False, keep=None, model=None):
     """Authors' metrics: per image on depth in metres, pixels with true depth 0 skipped, then averaged.
     tta: average the normal prediction with the prediction for mirrored audio, flipped back."""
-    net.eval()
+    model = model if model is not None else net
+    model.eval()
     errs = []
     with torch.no_grad():
         for audio, gt in loader(ds, shuffle=False):
             x = audio[:, pick].to(device)
-            pred = net(x)
+            pred = model(x)
             if tta:
-                pred = 0.5 * (pred + torch.flip(net(x[:, [1, 0]]), dims=[-1]))
+                pred = 0.5 * (pred + torch.flip(model(mirror(x)), dims=[-1]))
             pred = pred.cpu().numpy()
             if keep is not None:
                 keep.append(pred.astype(np.float16))
@@ -255,6 +341,11 @@ if os.path.exists(ckpt_path):
     ck = torch.load(ckpt_path, map_location=device)
     core.load_state_dict(ck["model"]); opt.load_state_dict(ck["optimizer"])
     start, history = ck["epoch"] + 1, ck["history"]
+    if ema_core is not None:
+        ema_core.load_state_dict(ck.get("ema", ck["model"]))
+    if sched is not None:
+        for _ in range(ck["epoch"]):
+            sched.step()
     print(f"resumed from epoch {ck['epoch']}")
 best_d1 = max([h["val_d1"] for h in history], default=-1.0)
 
@@ -274,7 +365,7 @@ if not a.test_only:
             audio, gt = audio[:, pick].to(device), gt.to(device)
             if a.mirror_aug:  # mirrored room = swapped ears + flipped depth (confirmed by the ear swap probe)
                 m = torch.rand(audio.shape[0], device=device) < 0.5
-                audio[m] = audio[m][:, [1, 0]]
+                audio[m] = mirror(audio[m])
                 gt[m] = torch.flip(gt[m], dims=[-1])
             opt.zero_grad()
             pred = net(audio)
@@ -292,19 +383,23 @@ if not a.test_only:
                     loss = loss + a.grad_w * grad_loss(pred, gt, mask)
             loss.backward()
             opt.step()
+            if ema_core is not None:
+                ema_update()
             losses.append(loss.item())
-        val = evaluate(val_set)
+        if sched is not None:
+            sched.step()
+        val = evaluate(val_set, model=ema_net)
         row = dict(epoch=epoch, train_loss=float(np.mean(losses)), seconds=round(time.time() - t0, 1),
                    **{f"val_{k}": float(v) for k, v in val.items()})
         history.append(row)
         print(f"epoch {epoch:3d}  loss {row['train_loss']:.4f}  val rmse {val['rmse']:.3f}  "
               f"rel {val['rel']:.3f}  d1 {val['d1']:.3f}  ({row['seconds']}s)", flush=True)
         torch.save(dict(model=core.state_dict(), optimizer=opt.state_dict(), epoch=epoch,
-                        history=history), ckpt_path + ".tmp")
+                        history=history, **({"ema": ema_core.state_dict()} if ema_core is not None else {})), ckpt_path + ".tmp")
         os.replace(ckpt_path + ".tmp", ckpt_path)  # never leaves a half-written checkpoint
         if val["d1"] > best_d1:  # model choice uses validation data only, never test
             best_d1 = val["d1"]
-            torch.save(dict(model=core.state_dict(), epoch=epoch, val={k: float(v) for k, v in val.items()}), best_path + ".tmp")
+            torch.save(dict(model=(ema_core if ema_core is not None else core).state_dict(), epoch=epoch, val={k: float(v) for k, v in val.items()}), best_path + ".tmp")
             os.replace(best_path + ".tmp", best_path)
         with open(hist_path, "w") as f:
             json.dump(history, f, indent=1)
@@ -313,6 +408,8 @@ if not a.test_only:
             break
 
 # ---- final scores on test ----
+if ema_core is not None:  # "last epoch" = the averaged weights at the end
+    core.load_state_dict(ema_core.state_dict())
 rows = {}
 name = f"U-Net ({a.channels})"
 for tag, ds in test_sets.items():
