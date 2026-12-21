@@ -18,6 +18,8 @@ What this script adds:
   * --loss log: L1 on log depth, so far surfaces count as much as near ones in relative terms
   * --add_bv1: joint training, Paris plus Berkeley converted to the Paris format (aligned audio timing,
     same audio length and spectrogram, depth in metres with the Paris scale; Berkeley pixels at its 12 m cap are ignored)
+  * --grad_w W: add W x an edge loss: masked L1 between the spatial gradients of predicted and true depth,
+    at 4 scales (every 1, 2, 4, 8 pixels), to fight the blur at object outlines (gradient matching as in MegaDepth)
   * --tta: also score the average of the normal and the mirrored prediction
   * --save_preds: save best-epoch test predictions, for seed ensembles (ensemble_bv2.py)
 
@@ -61,6 +63,7 @@ p.add_argument("--max_minutes", type=float, default=0, help="stop training after
 p.add_argument("--holdout", default="", help="location left out of training and validation, used only for testing")
 p.add_argument("--mirror_aug", action="store_true", help="training: with prob 0.5 swap left/right audio and flip the depth map left-right (both ears only)")
 p.add_argument("--loss", default="l1", choices=["l1", "log"], help="l1 = authors' masked L1 on depth; log = masked L1 on log depth (relative error, matches d1)")
+p.add_argument("--grad_w", type=float, default=0.0, help="weight of the multi-scale gradient (edge) loss added to the depth loss (0 = off)")
 p.add_argument("--add_bv1", default="", help="also train on BatVision V1 (Berkeley) data from this folder, converted to the Paris format")
 p.add_argument("--bv1_ratio", type=float, default=1.0, help="Berkeley samples per Paris training sample in each epoch (a new random draw every epoch)")
 p.add_argument("--bv1_shift", type=int, default=634, help="drop this many samples from the start of Berkeley audio so the direct sound lines up with Paris (measured by cross_bv1_bv2.py)")
@@ -134,6 +137,18 @@ if a.init:
 assert not ((a.mirror_aug or a.tta) and a.channels != "both"), "--mirror_aug and --tta need both ears"
 opt = torch.optim.AdamW(net.parameters(), lr=a.lr)
 l1 = nn.L1Loss()
+
+
+def grad_loss(pred, gt, mask, scales=(1, 2, 4, 8)):
+    """Edge loss: mean |change of (pred - gt) between neighbouring valid pixels|, averaged over 4 scales.
+    Zero when the predicted map has the same jumps as the true map, whatever its overall level."""
+    total = 0.0
+    for s in scales:
+        r, m = (pred - gt)[..., ::s, ::s], mask[..., ::s, ::s]
+        mx, my = m[..., :, 1:] & m[..., :, :-1], m[..., 1:, :] & m[..., :-1, :]
+        dx, dy = (r[..., :, 1:] - r[..., :, :-1]).abs(), (r[..., 1:, :] - r[..., :-1, :]).abs()
+        total = total + (dx[mx].sum() + dy[my].sum()) / (mx.sum() + my.sum()).clamp(min=1)
+    return total / len(scales)
 
 
 def loader(ds, shuffle):
@@ -268,6 +283,13 @@ if not a.test_only:
                 loss = l1(torch.log(pred[mask].clamp(min=1e-4)), torch.log(gt[mask]))
             else:
                 loss = l1(pred[mask], gt[mask])  # same masked L1 loss as the authors
+            if a.grad_w:  # edge loss on the same scale as the depth loss (log depth if --loss log)
+                if a.loss == "log":
+                    one = torch.ones_like(gt)
+                    lp, lg = torch.log(torch.where(mask, pred.clamp(min=1e-4), one)), torch.log(torch.where(mask, gt, one))
+                    loss = loss + a.grad_w * grad_loss(lp, lg, mask)
+                else:
+                    loss = loss + a.grad_w * grad_loss(pred, gt, mask)
             loss.backward()
             opt.step()
             losses.append(loss.item())
