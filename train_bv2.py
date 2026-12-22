@@ -35,6 +35,8 @@ What this script adds:
   * --arch NAME: replace the authors' U-Net by a U-Net with an ImageNet-pretrained encoder
     (segmentation_models_pytorch, e.g. resnet34); same sigmoid output on depth / max depth
   * --freq_mask F: training augmentation, blank a random band of up to F of the 256 frequency rows (SpecAugment style)
+  * --bins K: predict odds for K distances per pixel instead of one depth (odds.py). The map is then the likeliest
+    distance; the average and the median of the same odds are scored too, and the no-audio dummy gets the same treatment
   * --tta: also score the average of the normal and the mirrored prediction
   * --save_preds: save best-epoch test predictions, for seed ensembles (ensemble_bv2.py)
 
@@ -87,6 +89,7 @@ p.add_argument("--cosine", action="store_true", help="cosine learning rate decay
 p.add_argument("--arch", default="authors", help="authors = authors' unet_256; otherwise an encoder name for segmentation_models_pytorch, e.g. resnet34")
 p.add_argument("--encoder_weights", default="imagenet", help="pretrained weights for --arch (imagenet, or none for random start)")
 p.add_argument("--freq_mask", type=int, default=0, help="training: blank one random band of up to this many frequency rows per sample (0 = off)")
+p.add_argument("--bins", type=int, default=0, help="predict odds for this many distances per pixel (even steps in log depth, 0.2 m to max depth) instead of one depth (0 = off)")
 p.add_argument("--add_bv1", default="", help="also train on BatVision V1 (Berkeley) data from this folder, converted to the Paris format")
 p.add_argument("--bv1_ratio", type=float, default=1.0, help="Berkeley samples per Paris training sample in each epoch (a new random draw every epoch)")
 p.add_argument("--bv1_shift", type=int, default=634, help="drop this many samples from the start of Berkeley audio so the direct sound lines up with Paris (measured by cross_bv1_bv2.py)")
@@ -109,6 +112,8 @@ from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
 from dataloader.BatvisionV1_Dataset import BatvisionV1Dataset  # noqa: E402
 from models.unetbaseline_model import define_G  # noqa: E402
 from utils_criterion import compute_errors  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from odds import NEAR, decide, odds_loss, pack  # noqa: E402
 
 MAX_D = 12.0 if a.dataset == "bv1" else 30.0
 assert not (a.dataset == "bv1" and (a.holdout or a.shuffle_audio)), "--holdout and --shuffle_audio are for bv2 only"
@@ -162,7 +167,8 @@ class Chirp:
     SEARCH = 2000           # the direct sound is looked for in the first 2,000 samples (45 ms)
 
     def __init__(self, waves):
-        waves = np.concatenate(waves).astype(np.float64)            # every ear of every recording is one row
+        n = self.SEARCH + self.LEN  # only the start is needed, and real recordings differ in length by a sample or so
+        waves = np.concatenate([np.pad(w[:, :n], ((0, 0), (0, max(0, n - w.shape[1])))) for w in waves]).astype(np.float64)
         first = np.array([self.onset(w) for w in waves])
         cut = np.stack([self.take(w, t) for w, t in zip(waves, first)])
         self.t = cut[0] / (np.linalg.norm(cut[0]) + 1e-12)
@@ -318,15 +324,20 @@ def mirror(x):
     if x.shape[1] == 4:
         return torch.cat([x[:, [1, 0, 2]], -x[:, 3:4]], dim=1)
     return x[:, [1, 0]]
-in_ch = len(pick)
+in_ch, out_ch = len(pick), a.bins or 1
+assert not (a.bins and (a.loss != "l1" or a.grad_w)), "--bins has its own loss, leave out --loss and --grad_w"
 if a.arch == "authors":
-    net = define_G(cfg, input_nc=in_ch, output_nc=1, ngf=64, netG="unet_256", norm="batch",
+    net = define_G(cfg, input_nc=in_ch, output_nc=out_ch, ngf=64, netG="unet_256", norm="batch",
                    use_dropout=False, init_type="normal", init_gain=0.02,
                    gpu_ids=list(range(n_gpu)))
+    if a.bins:  # the odds need the raw numbers, so take off the final sigmoid
+        last = (net.module if isinstance(net, nn.DataParallel) else net).model.model
+        assert isinstance(last[-1], nn.Sigmoid)
+        last[-1] = nn.Identity()
 else:  # pretrained encoder: small data is the limit, so start from features learnt on ImageNet
     import segmentation_models_pytorch as smp
     w = None if a.encoder_weights == "none" else a.encoder_weights
-    net = smp.Unet(a.arch, encoder_weights=w, in_channels=in_ch, classes=1, activation="sigmoid")
+    net = smp.Unet(a.arch, encoder_weights=w, in_channels=in_ch, classes=out_ch, activation=None if a.bins else "sigmoid")
     print(f"U-Net with {a.arch} encoder, weights {w}, {sum(p.numel() for p in net.parameters()) / 1e6:.1f} M parameters")
     if n_gpu > 1:
         net = nn.DataParallel(net)
@@ -376,18 +387,35 @@ def loader(ds, shuffle, epoch=0):
                       generator=g, pin_memory=(device == "cuda"))
 
 
-def evaluate(ds, tta=False, keep=None, model=None):
+def predict_odds(model, x, tta, how, odds):
+    """Depth map (as a fraction of the maximum depth) from a network that predicts odds. Small batches: the odds are large."""
+    out = []
+    for part in x.split(16):
+        q = model(part).float().softmax(1)
+        if tta:
+            q = 0.5 * (q + torch.flip(model(mirror(part)).float().softmax(1), dims=[-1]))
+        if odds is not None:
+            odds.append(pack(q))
+        out.append(decide(q, MAX_D, how) / MAX_D)
+    return torch.cat(out)
+
+
+def evaluate(ds, tta=False, keep=None, model=None, how="likeliest", odds=None):
     """Authors' metrics: per image on depth in metres, pixels with true depth 0 skipped, then averaged.
-    tta: average the normal prediction with the prediction for mirrored audio, flipped back."""
+    tta: average the normal prediction with the prediction for mirrored audio, flipped back.
+    how, odds: only for --bins, which distance to pick from the odds, and a list that collects the odds for saving."""
     model = model if model is not None else net
     model.eval()
     errs = []
     with torch.no_grad():
         for audio, gt in loader(ds, shuffle=False):
             x = audio[:, pick].to(device)
-            pred = model(x)
-            if tta:
-                pred = 0.5 * (pred + torch.flip(model(mirror(x)), dims=[-1]))
+            if a.bins:
+                pred = predict_odds(model, x, tta, how, odds)
+            else:
+                pred = model(x)
+                if tta:
+                    pred = 0.5 * (pred + torch.flip(model(mirror(x)), dims=[-1]))
             pred = pred.cpu().numpy()
             if keep is not None:
                 keep.append(pred.astype(np.float16))
@@ -511,7 +539,9 @@ if not a.test_only:
             opt.zero_grad()
             pred = net(audio)
             mask = gt != 0
-            if a.loss == "log":  # relative error: 1 m off at 2 m costs as much as 5 m off at 10 m
+            if a.bins:
+                loss = odds_loss(pred, gt * MAX_D, MAX_D)
+            elif a.loss == "log":  # relative error: 1 m off at 2 m costs as much as 5 m off at 10 m
                 loss = l1(torch.log(pred[mask].clamp(min=1e-4)), torch.log(gt[mask]))
             else:
                 loss = l1(pred[mask], gt[mask])  # same masked L1 loss as the authors
@@ -548,6 +578,9 @@ if not a.test_only:
             print(f"time limit of {a.max_minutes} min reached after epoch {epoch}, stopping training", flush=True)
             break
 
+    if device == "cuda":
+        print(f"most GPU memory used: {torch.cuda.max_memory_allocated() / 2 ** 30:.1f} GB")
+
 # ---- final scores on test ----
 if ema_core is not None:  # "last epoch" = the averaged weights at the end
     core.load_state_dict(ema_core.state_dict())
@@ -561,15 +594,23 @@ if os.path.exists(best_path):
     name = f"{name}, best val epoch {bk['epoch']}"
     for tag, ds in test_sets.items():
         keep = [] if a.save_preds else None
-        rows[f"{name}{tag}"] = evaluate(ds, keep=keep)
+        odds = [] if a.save_preds and a.bins else None
+        rows[f"{name}{tag}"] = evaluate(ds, keep=keep, odds=odds)
         if keep is not None:
             np.save(os.path.join(a.out, f"test_preds{tag.replace(' ', '_').replace(',', '')}.npy"), np.concatenate(keep))
+        if odds is not None:
+            np.save(os.path.join(a.out, f"test_odds{tag.replace(' ', '_').replace(',', '')}.npy"), np.concatenate(odds))
+        if a.bins:
+            for how in ("median", "average"):
+                rows[f"  same odds, {how}{tag}"] = evaluate(ds, how=how)
         if a.tta:
             rows[f"{name}{tag}, mirror TTA"] = evaluate(ds, tta=True)
     if a.save_preds:  # validation predictions, so ensembles can be chosen without looking at the test set
-        keep = []
-        evaluate(val_set, keep=keep)
+        keep, odds = [], [] if a.bins else None
+        evaluate(val_set, keep=keep, odds=odds)
         np.save(os.path.join(a.out, "val_preds.npy"), np.concatenate(keep))
+        if odds is not None:
+            np.save(os.path.join(a.out, "val_odds.npy"), np.concatenate(odds))
 if a.shuffle_audio and not a.holdout:  # same weights as the row above, but every sample hears audio from another location
     rows[f"{name}, wrong audio"] = evaluate(SwapAudio(test_set, wrong_audio_perm(test_set, a.seed)))
 
@@ -580,13 +621,21 @@ if len(train_idx) > 5000:  # BV1: a random 5,000 training maps give the same med
     train_idx = np.random.default_rng(0).choice(len(full_train), 5000, replace=False)
 train_maps = np.stack([full_train[i][1][0].numpy() for i in train_idx])
 valid = np.where(train_maps > 0, train_maps, np.nan)
-median_map = np.nan_to_num(np.nanmedian(valid, axis=0), nan=np.nanmedian(valid))
+dummies = {"median map": np.nan_to_num(np.nanmedian(valid, axis=0), nan=np.nanmedian(valid))}
+if a.bins:  # the same advantage for the dummy: per pixel the likeliest distance over all training maps
+    share = torch.zeros(1, a.bins, *train_maps.shape[1:])
+    step = np.log(MAX_D / NEAR) / a.bins
+    for t in torch.from_numpy(train_maps):
+        k = (torch.log((t * MAX_D).clamp(min=NEAR) / NEAR) / step).long().clamp(0, a.bins - 1)
+        share[0].scatter_add_(0, k[None], (t > 0).float()[None])
+    dummies["likeliest map"] = (decide(share / share.sum(1, keepdim=True).clamp(min=1), MAX_D) / MAX_D)[0, 0].numpy()
 for tag, ds in test_sets.items():
     if a.overfit:
         ds = test_set
-    dummy = [compute_errors(ds[i][1][0].numpy() * MAX_D, median_map * MAX_D) for i in range(len(ds))]
-    m = np.array(dummy).mean(0)
-    rows[f"dummy: median map{tag}"] = dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
+    for kind, fixed_map in dummies.items():
+        dummy = [compute_errors(ds[i][1][0].numpy() * MAX_D, fixed_map * MAX_D) for i in range(len(ds))]
+        m = np.array(dummy).mean(0)
+        rows[f"dummy: {kind}{tag}"] = dict(rel=m[0], rmse=m[1], d1=m[2], d2=m[3], d3=m[4], log10=m[5], mae=m[6])
 
 table = pd.DataFrame(rows).T[["rmse", "rel", "log10", "d1", "d2", "d3"]].round(3)
 
