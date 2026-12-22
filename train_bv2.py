@@ -23,6 +23,13 @@ What this script adds:
   * --feats: audio input. mag = authors' magnitude spectrogram (default); logmag = log magnitude, standardised
     (weak late echoes from far walls are no longer tiny next to the direct sound); logmag_ipd = logmag plus
     2 channels of interaural phase difference (cos and sin), which carry the left/right time difference
+    sonar = the usual sonar / ultrasound receive chain, still 2 channels: time zero (each ear shifted so the direct
+    sound arrives at the same sample), pulse compression (divide out the chirp, estimated from the training recordings,
+    so a 3 ms chirp becomes a sharp click), log spectrogram, then every time-frequency bin standardised over the
+    training set (removes what is the same in every recording and brings weak late echoes to the same scale)
+  * --cache: load and process the Paris data once and keep it in memory (same numbers, less waiting for the disk)
+  * batches are reshuffled every epoch. Runs before 2026-12-22 reused the same batches in every epoch by mistake;
+    --fixed_batches repeats that
   * --ema D: score and keep an exponential moving average of the weights (decay D per step), smoother than any one epoch
   * --cosine: learning rate falls along a cosine curve to 1% of --lr by the last epoch
   * --arch NAME: replace the authors' U-Net by a U-Net with an ImageNet-pretrained encoder
@@ -72,7 +79,9 @@ p.add_argument("--holdout", default="", help="location left out of training and 
 p.add_argument("--mirror_aug", action="store_true", help="training: with prob 0.5 swap left/right audio and flip the depth map left-right (both ears only)")
 p.add_argument("--loss", default="l1", choices=["l1", "log"], help="l1 = authors' masked L1 on depth; log = masked L1 on log depth (relative error, matches d1)")
 p.add_argument("--grad_w", type=float, default=0.0, help="weight of the multi-scale gradient (edge) loss added to the depth loss (0 = off)")
-p.add_argument("--feats", default="mag", choices=["mag", "logmag", "logmag_ipd"], help="audio input features (Paris only); mag = authors' spectrogram")
+p.add_argument("--feats", default="mag", choices=["mag", "logmag", "logmag_ipd", "sonar"], help="audio input features (Paris only); mag = authors' spectrogram")
+p.add_argument("--cache", action="store_true", help="keep the processed Paris data in memory (always on for --feats sonar)")
+p.add_argument("--fixed_batches", action="store_true", help="reuse the same batches every epoch, as all runs before 2026-12-22 did")
 p.add_argument("--ema", type=float, default=0.0, help="decay per step of an exponential moving average of the weights (0 = off), used for validation, best.pt and test")
 p.add_argument("--cosine", action="store_true", help="cosine learning rate decay to 1%% of --lr at the last epoch")
 p.add_argument("--arch", default="authors", help="authors = authors' unet_256; otherwise an encoder name for segmentation_models_pytorch, e.g. resnet34")
@@ -127,20 +136,119 @@ class AudioFeats(torch.utils.data.Dataset):
         d = np.load(os.path.join(self.root, r["depth path"], r["depth file name"])).astype(np.float32) / 1000
         d[d > MAX_D] = MAX_D
         w, sr = torchaudio.load(os.path.join(self.root, r["audio path"], r["audio file name"]))
-        X = torch.stft(w[:, :self.n], n_fft=512, win_length=64, hop_length=16, window=self.win,
+        w = w[:, :self.n]
+        if self.kind == "sonar":
+            w = torch.from_numpy(self.stats.compress(w.numpy()))
+        X = torch.stft(w, n_fft=512, win_length=64, hop_length=16, window=self.win,
                        center=True, pad_mode="reflect", return_complex=True)
         mag = X.abs()
         if self.kind == "mag":
             f = mag
         else:
             f = torch.log(mag + 1e-4)
-            if self.stats is not None:
+            if self.stats is not None and self.kind != "sonar":
                 f = (f - self.stats[0]) / self.stats[1]
             if self.kind == "logmag_ipd":
                 c = X[0] * X[1].conj()
                 c = c / (X[0].abs() * X[1].abs() + 1e-8)
                 f = torch.cat([f, c.real[None], c.imag[None]])
         return self.tf(f), self.dtf(d)
+
+
+class Chirp:
+    """Time zero and pulse compression. The emitted chirp is estimated from training recordings: the direct sound
+    (speaker to ear) is lined up over many recordings and averaged, so the changing room echoes average out."""
+    PRE, LEN = 32, 224      # template starts 32 samples before the direct sound and lasts about 5 ms
+    SEARCH = 2000           # the direct sound is looked for in the first 2,000 samples (45 ms)
+
+    def __init__(self, waves):
+        waves = np.concatenate(waves).astype(np.float64)            # every ear of every recording is one row
+        first = np.array([self.onset(w) for w in waves])
+        cut = np.stack([self.take(w, t) for w, t in zip(waves, first)])
+        self.t = cut[0] / (np.linalg.norm(cut[0]) + 1e-12)
+        for _ in range(5):  # line up with the current average, average again
+            pos, score = zip(*[self.find(w) for w in waves])
+            cut = np.stack([self.take(w, q + self.PRE) for w, q in zip(waves, pos)])
+            cut /= np.linalg.norm(cut, axis=1, keepdims=True) + 1e-12
+            self.t = cut.mean(0); self.t /= np.linalg.norm(self.t)
+        self.t *= np.hanning(2 * 16)[:16].tolist() + [1.0] * (self.LEN - 48) + np.hanning(2 * 32)[32:].tolist()
+        self.t /= np.linalg.norm(self.t)
+        pos, score = zip(*[self.find(w) for w in waves])
+        self.pos, self.score = np.array(pos), np.array(score)
+        self.zero = int(np.median(self.pos))
+
+    def onset(self, w):
+        e = np.abs(w[:self.SEARCH]); return int(np.argmax(e > 0.3 * e.max()))
+
+    def take(self, w, t):
+        a0 = max(t - self.PRE, 0); c = w[a0:a0 + self.LEN]
+        return np.pad(c, (0, self.LEN - len(c)))
+
+    def find(self, w):
+        """Start of the best match with the template in the first part of the recording, and its correlation (0 to 1)."""
+        c = np.correlate(w[:self.SEARCH + self.LEN], self.t, mode="valid")
+        q = int(np.argmax(c))
+        return q, c[q] / (np.linalg.norm(w[q:q + self.LEN]) + 1e-12)
+
+    def deconvolve(self, w, reg=0.03):
+        n = 2 ** int(np.ceil(np.log2(w.shape[-1] + self.LEN)))
+        T = np.fft.rfft(self.t, n); P = np.abs(T) ** 2
+        return np.fft.irfft(np.fft.rfft(w, n) * np.conj(T) / (P + reg * P.max()), n)[..., :w.shape[-1]]
+
+    def compress(self, w):
+        out = np.zeros_like(w)
+        for k in range(len(w)):  # each ear has its own time zero, so any recording delay between the ears is removed too
+            d = self.find(w[k].astype(np.float64))[0] - self.zero
+            x = w[k][d:] if d >= 0 else np.concatenate([np.zeros(-d, w.dtype), w[k]])
+            x = x[:w.shape[1]]
+            out[k] = self.deconvolve(np.pad(x, (0, w.shape[1] - len(x))).astype(np.float64))
+        return out
+
+
+def make_chirp(ds, n=200):
+    waves = []
+    for j in np.linspace(0, len(ds) - 1, min(n, len(ds))).astype(int):
+        r = ds.instances.iloc[int(j)]
+        waves.append(torchaudio.load(os.path.join(ds.root_dir, r["audio path"], r["audio file name"]))[0].numpy())
+    c = Chirp(waves)
+    left, right = c.pos[0::2], c.pos[1::2]
+    q = lambda v: "/".join(f"{x:.0f}" for x in np.percentile(v, [5, 50, 95]))
+    env = lambda x: np.abs(np.fft.ifft(np.fft.fft(x) * np.r_[1, 2 * np.ones(len(x) // 2 - 1), 1, np.zeros(len(x) // 2 - 1)]))
+    width = lambda x: int((env(x) > env(x).max() / 2).sum())
+    pad = np.pad(c.t, (512, 1024 - c.LEN + 512))
+    print(f"chirp estimate from {len(waves)} recordings: match with single recordings, median {np.median(c.score):.2f}")
+    print(f"  direct sound starts at sample (5/50/95%): left {q(left)}, right {q(right)}, left minus right {q(left - right)}")
+    print(f"  pulse width at half height: {width(pad)} samples before compression, {width(c.deconvolve(pad))} after")
+    assert np.median(c.score) > 0.5, "the direct sound is not alike across recordings, so pulse compression would not work"
+    return c
+
+
+class Cached(torch.utils.data.Dataset):
+    """All samples of a dataset, processed once and kept in memory. norm: (mean, sd) maps for the audio, or None."""
+    def __init__(self, ds, norm=None):
+        self.instances = ds.instances
+        parts = list(DataLoader(ds, batch_size=64, num_workers=a.workers, generator=torch.Generator()))  # own generator: leaves the network's random start unchanged
+        self.x, self.y = torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts])
+        if norm is not None:
+            self.x = (self.x - norm[0]) / norm[1]
+
+    def __len__(self):
+        return len(self.x)
+
+    def __getitem__(self, i):
+        return self.x[i], self.y[i]
+
+
+class CachedBatches:
+    """Same batches as a DataLoader, cut straight out of a Cached dataset."""
+    def __init__(self, ds, shuffle, g):
+        self.ds, self.shuffle, self.g = ds, shuffle, g
+
+    def __iter__(self):
+        torch.empty((), dtype=torch.int64).random_(generator=self.g)  # a DataLoader draws one number first: same order
+        order = torch.randperm(len(self.ds), generator=self.g) if self.shuffle else torch.arange(len(self.ds))
+        for idx in order.split(a.batch_size):
+            yield self.ds.x[idx], self.ds.y[idx]
 
 
 FEAT_STATS = []
@@ -151,13 +259,23 @@ def BatvisionV2Dataset(cfg, f, location_blacklist=None, _V2=BatvisionV2Dataset):
         return BatvisionV1Dataset(cfg, f)
     ds = _V2(cfg, f, location_blacklist=location_blacklist)
     if a.feats == "mag":
-        return ds
+        return Cached(ds) if a.cache else ds
+    if a.feats == "sonar":
+        if not FEAT_STATS:  # chirp and per-bin mean and sd: training rows only (without the held-out room, if any)
+            tr = _V2(cfg, "train.csv", location_blacklist=[a.holdout] if a.holdout else None)
+            chirp = make_chirp(tr)
+            x = Cached(AudioFeats(tr, "sonar", chirp)).x
+            mu = x.mean(dim=(0, 1))  # over recordings and both ears, so mirroring stays exact
+            sd = (x - mu).pow(2).mean(dim=(0, 1)).sqrt()
+            FEAT_STATS.extend([chirp, (mu, sd.clamp(min=0.1 * float(sd.median())))])
+        return Cached(AudioFeats(ds, "sonar", FEAT_STATS[0]), FEAT_STATS[1])
     if not FEAT_STATS:  # fixed standardisation numbers from 64 training samples spread over all rooms
         raw = AudioFeats(_V2(cfg, "train.csv"), "logmag")
         x = torch.stack([raw[int(j)][0] for j in np.linspace(0, len(raw) - 1, 64)])
         FEAT_STATS.extend([float(x.mean()), float(x.std())])
         print(f"log magnitude standardisation: mean {FEAT_STATS[0]:.3f}, sd {FEAT_STATS[1]:.3f}")
-    return AudioFeats(ds, a.feats, FEAT_STATS)
+    ds = AudioFeats(ds, a.feats, FEAT_STATS)
+    return Cached(ds) if a.cache else ds
 cfg = NS(dataset=NS(dataset_dir=a.data, audio_format="spectrogram", preprocess="resize",
                     depth_norm=True, images_size=256, max_depth=MAX_D))
 
@@ -250,8 +368,10 @@ def grad_loss(pred, gt, mask, scales=(1, 2, 4, 8)):
     return total / len(scales)
 
 
-def loader(ds, shuffle):
-    g = torch.Generator(); g.manual_seed(a.seed)
+def loader(ds, shuffle, epoch=0):
+    g = torch.Generator(); g.manual_seed(a.seed if a.fixed_batches else a.seed * 100003 + epoch)
+    if isinstance(ds, Cached):
+        return CachedBatches(ds, shuffle, g)
     return DataLoader(ds, batch_size=a.batch_size, shuffle=shuffle, num_workers=a.workers,
                       generator=g, pin_memory=(device == "cuda"))
 
@@ -375,7 +495,7 @@ if not a.test_only:
             k = min(len(bv1_train), int(a.bv1_ratio * len(train_set)))
             pick_b = np.random.default_rng(a.seed * 1000 + epoch).choice(len(bv1_train), k, replace=False)
             epoch_set = torch.utils.data.ConcatDataset([train_set, Subset(bv1_train, pick_b.tolist())])
-        for audio, gt in loader(epoch_set, shuffle=True):
+        for audio, gt in loader(epoch_set, shuffle=True, epoch=epoch):
             audio, gt = audio[:, pick].to(device), gt.to(device)
             if a.mirror_aug:  # mirrored room = swapped ears + flipped depth (confirmed by the ear swap probe)
                 m = torch.rand(audio.shape[0], device=device) < 0.5
@@ -446,11 +566,15 @@ if os.path.exists(best_path):
             np.save(os.path.join(a.out, f"test_preds{tag.replace(' ', '_').replace(',', '')}.npy"), np.concatenate(keep))
         if a.tta:
             rows[f"{name}{tag}, mirror TTA"] = evaluate(ds, tta=True)
+    if a.save_preds:  # validation predictions, so ensembles can be chosen without looking at the test set
+        keep = []
+        evaluate(val_set, keep=keep)
+        np.save(os.path.join(a.out, "val_preds.npy"), np.concatenate(keep))
 if a.shuffle_audio and not a.holdout:  # same weights as the row above, but every sample hears audio from another location
     rows[f"{name}, wrong audio"] = evaluate(SwapAudio(test_set, wrong_audio_perm(test_set, a.seed)))
 
 # no-audio dummy on the same samples: median training depth per pixel (best constant for L1)
-full_train = BatvisionV2Dataset(cfg, "train.csv", location_blacklist=seen)
+full_train = train_set if isinstance(train_set, Cached) else BatvisionV2Dataset(cfg, "train.csv", location_blacklist=seen)
 train_idx = overfit_idx if a.overfit else range(len(full_train))
 if len(train_idx) > 5000:  # BV1: a random 5,000 training maps give the same median and fit in memory
     train_idx = np.random.default_rng(0).choice(len(full_train), 5000, replace=False)
