@@ -25,6 +25,9 @@ What this script adds:
     2 channels of interaural phase difference (cos and sin), which carry the left/right time difference
   * --ema D: score and keep an exponential moving average of the weights (decay D per step), smoother than any one epoch
   * --cosine: learning rate falls along a cosine curve to 1% of --lr by the last epoch
+  * --arch NAME: replace the authors' U-Net by a U-Net with an ImageNet-pretrained encoder
+    (segmentation_models_pytorch, e.g. resnet34); same sigmoid output on depth / max depth
+  * --freq_mask F: training augmentation, blank a random band of up to F of the 256 frequency rows (SpecAugment style)
   * --tta: also score the average of the normal and the mirrored prediction
   * --save_preds: save best-epoch test predictions, for seed ensembles (ensemble_bv2.py)
 
@@ -72,6 +75,9 @@ p.add_argument("--grad_w", type=float, default=0.0, help="weight of the multi-sc
 p.add_argument("--feats", default="mag", choices=["mag", "logmag", "logmag_ipd"], help="audio input features (Paris only); mag = authors' spectrogram")
 p.add_argument("--ema", type=float, default=0.0, help="decay per step of an exponential moving average of the weights (0 = off), used for validation, best.pt and test")
 p.add_argument("--cosine", action="store_true", help="cosine learning rate decay to 1%% of --lr at the last epoch")
+p.add_argument("--arch", default="authors", help="authors = authors' unet_256; otherwise an encoder name for segmentation_models_pytorch, e.g. resnet34")
+p.add_argument("--encoder_weights", default="imagenet", help="pretrained weights for --arch (imagenet, or none for random start)")
+p.add_argument("--freq_mask", type=int, default=0, help="training: blank one random band of up to this many frequency rows per sample (0 = off)")
 p.add_argument("--add_bv1", default="", help="also train on BatVision V1 (Berkeley) data from this folder, converted to the Paris format")
 p.add_argument("--bv1_ratio", type=float, default=1.0, help="Berkeley samples per Paris training sample in each epoch (a new random draw every epoch)")
 p.add_argument("--bv1_shift", type=int, default=634, help="drop this many samples from the start of Berkeley audio so the direct sound lines up with Paris (measured by cross_bv1_bv2.py)")
@@ -195,9 +201,17 @@ def mirror(x):
         return torch.cat([x[:, [1, 0, 2]], -x[:, 3:4]], dim=1)
     return x[:, [1, 0]]
 in_ch = len(pick)
-net = define_G(cfg, input_nc=in_ch, output_nc=1, ngf=64, netG="unet_256", norm="batch",
-               use_dropout=False, init_type="normal", init_gain=0.02,
-               gpu_ids=list(range(n_gpu)))
+if a.arch == "authors":
+    net = define_G(cfg, input_nc=in_ch, output_nc=1, ngf=64, netG="unet_256", norm="batch",
+                   use_dropout=False, init_type="normal", init_gain=0.02,
+                   gpu_ids=list(range(n_gpu)))
+else:  # pretrained encoder: small data is the limit, so start from features learnt on ImageNet
+    import segmentation_models_pytorch as smp
+    w = None if a.encoder_weights == "none" else a.encoder_weights
+    net = smp.Unet(a.arch, encoder_weights=w, in_channels=in_ch, classes=1, activation="sigmoid")
+    print(f"U-Net with {a.arch} encoder, weights {w}, {sum(p.numel() for p in net.parameters()) / 1e6:.1f} M parameters")
+    if n_gpu > 1:
+        net = nn.DataParallel(net)
 net = net.to(device)
 core = net.module if isinstance(net, nn.DataParallel) else net
 if a.init:
@@ -367,6 +381,13 @@ if not a.test_only:
                 m = torch.rand(audio.shape[0], device=device) < 0.5
                 audio[m] = mirror(audio[m])
                 gt[m] = torch.flip(gt[m], dims=[-1])
+            if a.freq_mask:  # SpecAugment style: hide one random frequency band per sample
+                F = audio.shape[-2]
+                width = torch.randint(0, a.freq_mask + 1, (audio.shape[0], 1), device=device)
+                start = (torch.rand(audio.shape[0], 1, device=device) * (F - width)).long()
+                rows = torch.arange(F, device=device)[None]
+                band = (rows >= start) & (rows < start + width)
+                audio = audio.masked_fill(band[:, None, :, None], 0.0)
             opt.zero_grad()
             pred = net(audio)
             mask = gt != 0
