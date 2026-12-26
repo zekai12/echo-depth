@@ -18,6 +18,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 GRID, WIDTH = 16, 256  # tiles per side of the code, numbers per tile
 
@@ -97,15 +98,16 @@ def match(student, teacher, tau=0.1, places=32):
 
 def stretch(x, depth, s, t0, scale=None):
     """x: (batch, channels, frequency, time), depth: fraction of the maximum depth, s: (batch,) how much bigger the room is,
-    t0: column of the direct sound. scale: (mean, sd) maps if every bin of x is standardised by its own numbers, else None.
+    t0: column of the direct sound, one number or one per channel. scale: (mean, sd) maps if every bin of x is standardised by its own numbers, else None.
     Only the timing changes: how loud echoes and background noise would be in the other room is not modelled."""
     raw = x if scale is None else x * scale[1] + scale[0]
     W = x.shape[-1]
-    col = torch.arange(W, device=x.device, dtype=x.dtype)[None]
-    src = torch.where(col <= t0, col, t0 + (col - t0) / s[:, None]).clamp(0, W - 1)
+    col = torch.arange(W, device=x.device, dtype=x.dtype)[None, None]
+    t0 = torch.as_tensor(t0, device=x.device, dtype=x.dtype).reshape(1, -1, 1)
+    src = torch.where(col <= t0, col, t0 + (col - t0) / s[:, None, None]).clamp(0, W - 1)  # (batch, 1 or channels, time)
     lo = src.floor().clamp(max=W - 2)
-    part = (src - lo)[:, None, None]
-    lo = lo.long()[:, None, None].expand(-1, x.shape[1], x.shape[2], -1)
+    part = (src - lo)[:, :, None]
+    lo = lo.long()[:, :, None].expand(-1, x.shape[1], x.shape[2], -1)
     new = raw.gather(-1, lo) * (1 - part) + raw.gather(-1, lo + 1) * part
     s = s[:, None, None, None]
     unknown = (depth >= 1) & (s < 1)  # at the maximum depth the true distance is not known, so it can't be shrunk
@@ -122,3 +124,79 @@ def earlier(room, time, n, seconds):
             if a - k >= 0 and room[order[a - k]] == room[i] and 0 <= time[i] - time[order[a - k]] <= seconds:
                 out[k - 1, i] = order[a - k]
     return out
+
+
+class Tidy(nn.Module):
+    """A small U-Net in 3D (distance, up/down, left/right): a strong echo from one spot says where the rest of that wall is."""
+    def __init__(self, c, wider=(1.5, 2)):
+        super().__init__()
+        b, a = (int(c * w) // 4 * 4 for w in wider)
+        conv = lambda i, o: nn.Sequential(nn.Conv3d(i, o, 3, padding=1), nn.GroupNorm(4, o), nn.GELU())
+        self.a, self.b, self.c = conv(c, c), nn.Sequential(conv(c, b), conv(b, b)), nn.Sequential(conv(b, a), conv(a, a))
+        self.up_b, self.up_a = conv(a + b, b), conv(b + c, c)
+        self.out = nn.Conv3d(c, 1, 1)
+
+    def forward(self, x):
+        x = self.a(x)
+        y = self.b(F.avg_pool3d(x, 2))
+        z = self.c(F.avg_pool3d(y, 2))
+        up = lambda v, like: F.interpolate(v, size=like.shape[-3:], mode="trilinear", align_corners=False)
+        y = self.up_b(torch.cat([up(z, y), y], 1))
+        return self.out(self.up_a(torch.cat([up(y, x), x], 1)))
+
+
+class Beam(nn.Module):
+    """Puts every echo back to the places it can have come from. Sonar and ultrasound machines make their pictures this way (delay
+    and sum); here the weights are learned.
+    An echo from distance r comes back after 2 r / (speed of sound). So for every tile of the picture and every candidate
+    distance we know the moment to look at. What an echo from that direction sounds like (which ear first, which ear louder,
+    which pitches the ear shape takes away) is learned once per direction and holds for every distance. A small 3D network
+    (Tidy) then compares tiles and distances with each other. The result is added to the odds of the U-Net.
+      kinds   channels of every kind of input picture, e.g. [2, 2, 1]: two ears at 30 m, two ears at 8 m, delay between the ears
+      t0      column of the direct sound in every kind of picture, for pictures 256 columns wide
+      per_m   columns per metre of distance in every kind of picture, also for 256 columns"""
+    def __init__(self, kinds, t0, per_m, bins, far, near=0.2, tiles=16, width=32, hidden=48, last=32, view=(87, 58)):
+        super().__init__()
+        self.kinds, self.bins, self.tiles = kinds, bins, tiles
+        conv = lambda i, o, step: [nn.Conv2d(i, o, 3, stride=(step, 1), padding=1), nn.GroupNorm(4, o), nn.GELU()]
+        self.listen = nn.ModuleList([nn.Sequential(*conv(k, 16, 2), *conv(16, 32, 2), *conv(32, 32, 2), nn.AdaptiveAvgPool2d((16, None)),
+                                                   nn.Flatten(1, 2), nn.Conv1d(32 * 16, width, 1)) for k in kinds])
+        step = math.log(far / near) / bins
+        z = near * torch.exp(step * (torch.arange(bins) + 0.5))
+        g = (torch.arange(tiles) + 0.5) / tiles * 2 - 1
+        tan = [math.tan(math.radians(v / 2)) for v in view]
+        slant = (1 + (g[None] * tan[0]) ** 2 + (g[:, None] * tan[1]) ** 2).sqrt()  # distance along the ray / depth
+        r = (z[:, None, None] * slant).flatten()
+        self.register_buffer("col", torch.stack([(t + m * r + 0.5) / 256 * 2 - 1 for t, m in zip(t0, per_m)]), persistent=False)
+        self.register_buffer("per_m", torch.tensor(per_m, dtype=torch.float32) / 128, persistent=False)
+        self.late = nn.Parameter(torch.zeros(len(kinds)))  # metres to look later than the geometry says (speaker beside the ears, length of the chirp)
+        c = width * len(kinds)
+        self.dir1, self.dir2 = (nn.Parameter(0.5 * torch.randn(1, k, 1, tiles, tiles)) for k in (c, hidden))  # what is learned per direction
+        self.mix1, self.mix2 = nn.Conv3d(c, hidden, 1), nn.Conv3d(hidden, last, 1)
+        self.clean = nn.Sequential(nn.GELU(), Tidy(last))
+
+    def weigh(self, *look):
+        v = torch.cat(look, 1).unflatten(2, (self.bins, self.tiles, self.tiles))     # (batch, features, distance, up/down, left/right)
+        v = F.gelu(self.mix1(v * (1 + self.dir1)))
+        return self.mix2(v * (1 + self.dir2))
+
+    def forward(self, x):
+        # training: keep only what goes from step to step and work the rest out again for the gradients. Same numbers, much less memory
+        do = (lambda f, *v: checkpoint(f, *v, use_reentrant=False, preserve_rng_state=False)) if torch.is_grad_enabled() else (lambda f, *v: f(*v))
+        look = []
+        for part, listen, col in zip(x.split(self.kinds, 1), self.listen, self.col + (self.late * self.per_m)[:, None]):
+            f = do(listen, part)[:, :, None]                                         # (batch, width, 1, time)
+            at = torch.stack([col, torch.zeros_like(col)], -1)[None, None].expand(len(x), -1, -1, -1)
+            look.append(F.grid_sample(f.float(), at, padding_mode="zeros", align_corners=False)[:, :, 0])
+        return do(self.clean, do(self.weigh, *look))[:, 0]                           # odds: (batch, distance, up/down, left/right)
+
+
+class WithBeam(nn.Module):
+    """A U-Net and a beam layer that look at the same sound: their odds are multiplied (the raw numbers added). unet = None: the beam layer alone."""
+    def __init__(self, unet, beam):
+        super().__init__()
+        self.unet, self.beam = unet, beam
+
+    def forward(self, x):
+        out = F.interpolate(self.beam(x), size=x.shape[-2:], mode="bilinear", align_corners=False)
+        return out if self.unet is None else out + self.unet(x)
