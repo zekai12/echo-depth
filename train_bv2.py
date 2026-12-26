@@ -27,6 +27,15 @@ What this script adds:
     sound arrives at the same sample), pulse compression (divide out the chirp, estimated from the training recordings,
     so a 3 ms chirp becomes a sharp click), log spectrogram, then every time-frequency bin standardised over the
     training set (removes what is the same in every recording and brings weak late echoes to the same scale)
+  * --line_up: every recording is shifted so that the direct sound (speaker straight to the ears) starts at the same moment.
+    Needed if the recorder does not always start at the same time (listen_bv2.py measures that)
+  * --views 30,8: next to the authors' spectrogram of 30 m a close-up of the first 8 m, 4 times finer in time. Nearly all pixels
+    are nearer than 8 m, but in the authors' picture they share a quarter of the columns
+  * --delay M: one more picture, for the first M metres: which delay between the ears fits best at every moment (left or right)
+  * --log: log loudness, standardised, for the options above
+  * --beam: add a layer that puts every echo back to the places it can have come from, as sonar and ultrasound machines do
+    (Beam in echo_model.py). In a U-Net nothing says which moment of the sound belongs to which distance, it has to be learned
+    from few rooms; here the geometry says it. Its odds are multiplied with those of the U-Net. Needs --bins
   * --cache: load and process the Paris data once and keep it in memory (same numbers, less waiting for the disk)
   * batches are reshuffled every epoch. Runs before 2026-12-22 reused the same batches in every epoch by mistake;
     --fixed_batches repeats that
@@ -98,11 +107,17 @@ p.add_argument("--mirror_aug", action="store_true", help="training: with prob 0.
 p.add_argument("--loss", default="l1", choices=["l1", "log"], help="l1 = authors' masked L1 on depth; log = masked L1 on log depth (relative error, matches d1)")
 p.add_argument("--grad_w", type=float, default=0.0, help="weight of the multi-scale gradient (edge) loss added to the depth loss (0 = off)")
 p.add_argument("--feats", default="mag", choices=["mag", "logmag", "logmag_ipd", "sonar"], help="audio input features (Paris only); mag = authors' spectrogram")
-p.add_argument("--cache", action="store_true", help="keep the processed Paris data in memory (always on for --feats sonar)")
+p.add_argument("--line_up", action="store_true", help="shift every recording so that the direct sound starts at the same moment (sound.py)")
+p.add_argument("--views", default="30", help="spectrograms to use, by range in metres: 30 = the authors', 30,8 = also a close-up of the first 8 m (sound.py)")
+p.add_argument("--delay", type=float, default=0, help="add a picture of the delay between the ears for the first so many metres (0 = off, sound.py)")
+p.add_argument("--log", action="store_true", help="log loudness, standardised (with --line_up, --views or --delay)")
+p.add_argument("--beam", action="store_true", help="add a layer that puts every echo back to the places it can have come from (Beam in echo_model.py), with --bins")
+p.add_argument("--beam_lr", type=float, default=0.001, help="learning rate of the beam layer next to a U-Net (it starts from random numbers, the U-Net from ImageNet)")
+p.add_argument("--cache", action="store_true", help="keep the processed Paris data in memory (always on for --feats sonar and the options above)")
 p.add_argument("--fixed_batches", action="store_true", help="reuse the same batches every epoch, as all runs before 2026-12-22 did")
 p.add_argument("--ema", type=float, default=0.0, help="decay per step of an exponential moving average of the weights (0 = off), used for validation, best.pt and test")
 p.add_argument("--cosine", action="store_true", help="cosine learning rate decay to 1%% of --lr at the last epoch")
-p.add_argument("--arch", default="authors", help="authors = authors' unet_256; otherwise an encoder name for segmentation_models_pytorch, e.g. resnet34")
+p.add_argument("--arch", default="authors", help="authors = authors' unet_256; beam = only the --beam layer, no U-Net; otherwise an encoder name for segmentation_models_pytorch, e.g. resnet34")
 p.add_argument("--encoder_weights", default="imagenet", help="pretrained weights for --arch (imagenet, or none for random start)")
 p.add_argument("--freq_mask", type=int, default=0, help="training: blank one random band of up to this many frequency rows per sample (0 = off)")
 p.add_argument("--bins", type=int, default=0, help="predict odds for this many distances per pixel (even steps in log depth, 0.2 m to max depth) instead of one depth (0 = off)")
@@ -145,6 +160,9 @@ import echo_model  # noqa: E402
 
 MAX_D = 12.0 if a.dataset == "bv1" else 30.0
 assert not (a.dataset == "bv1" and (a.holdout or a.shuffle_audio)), "--holdout and --shuffle_audio are for bv2 only"
+new_sound = a.line_up or a.views != "30" or a.delay > 0 or a.log or a.beam  # the input pictures of sound.py
+if new_sound:
+    import sound  # noqa: E402
 own_net = a.ask or a.input != "echo"  # the network of echo_model.py
 if own_net:
     assert a.arch != "authors" and a.bins, "--ask and --input photo or depth need --arch (e.g. resnet34) and --bins"
@@ -289,13 +307,28 @@ class Pictures(torch.utils.data.Dataset):
         return torch.from_numpy(np.ascontiguousarray(im.transpose(2, 0, 1))).float(), d
 
 
+class DepthOnly(torch.utils.data.Dataset):
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        return self.ds[i][1]
+
+
 class Cached(torch.utils.data.Dataset):
-    """All samples of a dataset, processed once and kept in memory. norm: (mean, sd) maps for the audio, or None."""
+    """All samples of a dataset, processed once and kept in memory. norm: (mean, sd) maps for the audio, or None.
+    x: the input pictures, if they are ready already."""
     earlier = None  # --context: for every sample the numbers of the samples before it
     code = None     # --teacher: the teacher's code for every sample, normal and mirrored
 
-    def __init__(self, ds, norm=None):
+    def __init__(self, ds, norm=None, x=None):
         self.instances = ds.instances
+        if x is not None:
+            self.x, self.y = x, torch.cat(list(DataLoader(DepthOnly(ds), batch_size=64, num_workers=a.workers, generator=torch.Generator())))
+            return
         parts = list(DataLoader(ds, batch_size=64, num_workers=a.workers, generator=torch.Generator()))  # own generator: leaves the network's random start unchanged
         self.x, self.y = torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts])
         if norm is not None:
@@ -305,7 +338,7 @@ class Cached(torch.utils.data.Dataset):
         return len(self.x)
 
     def __getitem__(self, i):
-        return self.x[i], self.y[i]
+        return self.x[i].float(), self.y[i]
 
 
 class CachedBatches:
@@ -317,7 +350,7 @@ class CachedBatches:
         torch.empty((), dtype=torch.int64).random_(generator=self.g)  # a DataLoader draws one number first: same order
         order = torch.randperm(len(self.ds), generator=self.g) if self.shuffle else torch.arange(len(self.ds))
         for idx in order.split(a.batch_size):
-            x = self.ds.x[idx]
+            x = self.ds.x[idx].float()  # some are kept with 16 bits to save memory
             if self.ds.earlier is not None:
                 x = torch.cat([x] + [self.ds.x[e[idx]] for e in self.ds.earlier], 1)
             yield (x, self.ds.y[idx]) if self.ds.code is None else (x, self.ds.y[idx], self.ds.code[idx])
@@ -325,6 +358,42 @@ class CachedBatches:
 
 FEAT_STATS = []
 RawParis = BatvisionV2Dataset
+VIEWS = [float(m) for m in a.views.split(",")]
+SOUND = {}  # from the training recordings: the average direct sound, and mean and sd of every kind of picture
+
+
+def sound_pictures(ds):
+    """The input pictures of sound.py for all recordings of a dataset: two ears per view, then the delay between the ears."""
+    from dataloader.utils_dataset import get_transform
+    small, wave, start = get_transform(cfg, convert=False), sound.load(ds.root_dir, ds.instances), 330  # typical start of the direct sound
+    if a.line_up:
+        quiet = sound.no_rumble(wave)
+        if not SOUND:
+            SOUND["form"] = sound.direct_sound(quiet)
+        begin = sound.starts(quiet, SOUND["form"])
+        print("lined up: the direct sound started at sample (5/50/95%) " + "/".join(f"{v:.0f}" for v in np.percentile(begin, [5, 50, 95]))
+              + ", left minus right " + "/".join(f"{v:.0f}" for v in np.percentile(begin[:, 0] - begin[:, 1], [5, 50, 95])))
+        wave, start = sound.line_up(wave, begin.float().mean(1).round().long()), sound.START
+    x = torch.empty(len(wave), 2 * len(VIEWS) + (a.delay > 0), 256, 256, dtype=torch.float16)  # 16 bits: simulated rooms take a lot of memory
+    for n in range(0, len(wave), 64):
+        w = wave[n:n + 64]
+        v = [sound.spectrogram(w, m, 0 if m >= MAX_D else start) for m in VIEWS]
+        v = [torch.log(q + 1e-4) for q in v] if a.log else v
+        x[n:n + 64] = torch.cat([small(q) for q in v + ([sound.delays(w, a.delay, start)] if a.delay else [])], 1)
+    kinds = [slice(2 * k, 2 * k + 2) for k in range(len(VIEWS))] + ([slice(2 * len(VIEWS), None)] if a.delay else [])
+    if "norm" not in SOUND:
+        SOUND["norm"] = [(float(q.mean()), float(q.std())) for q in (x[:2048, k].float() for k in kinds)]
+        ranges = [m for m in VIEWS for _ in "LR"] + [a.delay] * (a.delay > 0)  # of every channel, in metres
+        per_sample = [256 / (int(2 * m / 340 * 44100) + (0 if m >= MAX_D else start)) for m in ranges]
+        SOUND["t0"] = [start * w - 0.5 for w in per_sample]  # column where the direct sound starts
+        SOUND["per_m"] = [2 / 340 * 44100 * w for w in per_sample]  # columns per metre of distance
+    for n, (k, (mean, sd)) in enumerate(zip(kinds, SOUND["norm"])):
+        for part in x.split(256):
+            if a.log:
+                part[:, k] = ((part[:, k].float() - mean) / sd).half()
+            elif n > 0:  # bring the added pictures to the scale of the first one, which stays as the authors have it
+                part[:, k] = ((part[:, k].float() - (mean if n == len(VIEWS) else 0)) * (SOUND["norm"][0][1] / sd)).half()
+    return x
 
 
 def BatvisionV2Dataset(cfg, f, location_blacklist=None, _V2=BatvisionV2Dataset):  # same call for both datasets
@@ -333,6 +402,8 @@ def BatvisionV2Dataset(cfg, f, location_blacklist=None, _V2=BatvisionV2Dataset):
     ds = _V2(cfg, f, location_blacklist=location_blacklist)
     if a.input != "echo":
         return Cached(Pictures(ds, a.input))
+    if new_sound:
+        return Cached(ds, x=sound_pictures(ds))
     if a.feats == "mag":
         return Cached(ds) if a.cache else ds
     if a.feats == "sonar":
@@ -388,6 +459,10 @@ if a.feats == "logmag_ipd":
     pick = [0, 1, 2, 3]
 if a.input == "photo":
     pick = [0, 1, 2]
+if new_sound and a.input == "echo":
+    assert a.channels == "both" and a.feats == "mag" and a.dataset == "bv2" and not a.context and not a.add_bv1, \
+        "--line_up, --views, --delay and --log are for both ears, Paris, and not for --feats, --context or --add_bv1"
+    pick = list(range(2 * len(VIEWS) + (a.delay > 0)))
 if a.context:
     assert a.channels == "both" and a.feats != "logmag_ipd" and not a.holdout, "--context is for both ears, magnitude inputs and the normal split"
     pick = list(range(2 * (a.context + 1)))  # left and right now, left and right one echo ago, ...
@@ -410,6 +485,9 @@ def mirror(x):
         return torch.flip(x, dims=[-1])
     if a.context:
         return x.unflatten(1, (-1, 2)).flip(2).flatten(1, 2)
+    if new_sound:  # swap the ears in every view; a delay picture is turned upside down
+        n = 2 * len(VIEWS)
+        return torch.cat([x[:, :n].unflatten(1, (-1, 2)).flip(2).flatten(1, 2), x[:, n:].flip(-2)], 1)
     if x.shape[1] == 4:
         return torch.cat([x[:, [1, 0, 2]], -x[:, 3:4]], dim=1)
     return x[:, [1, 0]]
@@ -427,6 +505,9 @@ elif own_net:
     w = None if a.encoder_weights == "none" else a.encoder_weights
     net = echo_model.Net(a.arch, w, in_ch, a.bins, picture=a.input != "echo")
     print(f"network of echo_model.py, input {a.input}, {a.arch} encoder, weights {w}, {sum(p.numel() for p in net.parameters()) / 1e6:.1f} M parameters")
+elif a.arch == "beam":
+    assert a.beam, "--arch beam needs --beam"
+    net = None
 else:  # pretrained encoder: small data is the limit, so start from features learnt on ImageNet
     import segmentation_models_pytorch as smp
     w = None if a.encoder_weights == "none" else a.encoder_weights
@@ -434,6 +515,12 @@ else:  # pretrained encoder: small data is the limit, so start from features lea
     print(f"U-Net with {a.arch} encoder, weights {w}, {sum(p.numel() for p in net.parameters()) / 1e6:.1f} M parameters")
     if n_gpu > 1:
         net = nn.DataParallel(net)
+if a.beam:
+    assert a.bins and a.input == "echo" and not own_net and n_gpu <= 1, "--beam needs --bins, a U-Net and one GPU"
+    first = list(range(0, 2 * len(VIEWS), 2)) + ([2 * len(VIEWS)] if a.delay else [])  # first channel of every kind of picture
+    beam = echo_model.Beam([2] * len(VIEWS) + [1] * (a.delay > 0), [SOUND["t0"][k] for k in first], [SOUND["per_m"][k] for k in first], a.bins, MAX_D)
+    net = echo_model.WithBeam(net, beam)
+    print(f"beam layer, {sum(p.numel() for p in beam.parameters()) / 1e6:.2f} M parameters")
 net = net.to(device)
 core = net.module if isinstance(net, nn.DataParallel) else net
 if a.init:
@@ -457,7 +544,9 @@ if a.teacher and not a.test_only:
     print(f"teacher: sees the {st['input']}, its epoch {tk['epoch']}, val d1 {tk['val']['d1']:.3f}. Its decoder and its code for {len(train_set.code)} training samples are used")
     del teacher, code
 if a.stretch:  # the column where the direct sound starts, so that only what comes after it is stretched
-    if a.feats == "sonar":
+    if new_sound:
+        T0, SCALE = torch.tensor(SOUND["t0"], device=device), None
+    elif a.feats == "sonar":
         T0 = (FEAT_STATS[0].zero / 16 + 0.5) / (1 + int((2 * MAX_D / 340) * 44100) // 16) * 256 - 0.5
         SCALE = tuple(v.to(device) for v in FEAT_STATS[1])
     else:
@@ -465,10 +554,11 @@ if a.stretch:  # the column where the direct sound starts, so that only what com
         loud = train_set.x if a.feats == "mag" else torch.exp(train_set.x * FEAT_STATS[1] + FEAT_STATS[0])
         loud = loud.mean(dim=(0, 1, 2))
         T0 = float((loud > 0.3 * loud.max()).float().argmax())
-    print(f"stretch: direct sound at column {T0:.1f} of 256, half of the rooms up to {a.stretch} times bigger or smaller")
+    print(f"stretch: direct sound at column {', '.join(f'{t:.1f}' for t in np.atleast_1d(SOUND['t0'] if new_sound else T0))} of 256, half of the rooms up to {a.stretch} times bigger or smaller")
 if a.amp:
     torch.backends.cudnn.benchmark = True
-    net = net.to(memory_format=torch.channels_last)
+    if a.arch != "beam":
+        (net.unet if a.beam else net).to(memory_format=torch.channels_last)  # faster for 2D layers; the beam layer is 3D
 scaler = torch.amp.GradScaler(device, enabled=a.amp)
 
 
@@ -477,7 +567,8 @@ def short_numbers():
     return torch.autocast(device, torch.float16 if device == "cuda" else torch.bfloat16) if a.amp else contextlib.nullcontext()
 
 
-opt = torch.optim.AdamW(net.parameters(), lr=a.lr)
+opt = torch.optim.AdamW([dict(params=net.unet.parameters()), dict(params=net.beam.parameters(), lr=a.beam_lr)]
+                        if a.beam and a.arch != "beam" else net.parameters(), lr=a.lr)
 sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.01) if a.cosine else None
 ema_net = None
 if a.ema:
@@ -752,7 +843,7 @@ if not a.test_only:
 if ema_core is not None:  # "last epoch" = the averaged weights at the end
     core.load_state_dict(ema_core.state_dict())
 rows = {}
-name = f"U-Net ({a.channels})" if not own_net else {"echo": "ask the sound", "photo": "sees the photo", "depth": "sees the depth"}[a.input]
+name = "beam layer alone" if a.arch == "beam" else f"U-Net ({a.channels})" + ", beam layer" * a.beam if not own_net else {"echo": "ask the sound", "photo": "sees the photo", "depth": "sees the depth"}[a.input]
 for tag, ds in test_sets.items():
     rows[f"{name}, last epoch{tag}"] = evaluate(ds)
 if os.path.exists(best_path):
