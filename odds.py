@@ -31,7 +31,8 @@ def odds_loss(logits, depth, far, sd=1.0):
     K = logits.shape[1]
     _, step = centres(K, far)
     y = ((torch.log(depth.clamp(min=NEAR)) - math.log(NEAR)) / step - 0.5).clamp(0, K - 1)
-    near = torch.cat([y.floor() + m for m in range(-2, 4)], dim=1)
+    reach = 2 if sd <= 1 else math.ceil(2.5 * sd)  # how many bins on either side of the true distance get a share
+    near = torch.cat([y.floor() + m for m in range(-reach, reach + 2)], dim=1)
     w = torch.exp(-0.5 * ((near - y) / sd) ** 2) * ((near >= 0) & (near <= K - 1))
     w = w / w.sum(1, keepdim=True)
     lp = torch.log_softmax(logits, dim=1).gather(1, near.clamp(0, K - 1).long())
