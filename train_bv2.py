@@ -525,8 +525,9 @@ net = net.to(device)
 core = net.module if isinstance(net, nn.DataParallel) else net
 if a.init:
     ik = torch.load(a.init, map_location=device)
-    core.load_state_dict(ik["model"])
-    print(f"initialised from {a.init} (its epoch {ik.get('epoch')})")
+    left = core.load_state_dict(ik["model"], strict=not a.beam)
+    assert not left.unexpected_keys and all(k.startswith("unet.") for k in left.missing_keys), "--init is from another network"
+    print(f"initialised from {a.init} (its epoch {ik.get('epoch')}){', the beam layer only' if left.missing_keys else ''}")
 assert not ((a.mirror_aug or a.tta) and a.channels != "both"), "--mirror_aug and --tta need both ears"
 if a.teacher and not a.test_only:
     st = json.load(open(os.path.join(a.teacher, "settings.json")))
