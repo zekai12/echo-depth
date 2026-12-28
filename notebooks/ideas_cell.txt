@@ -1,0 +1,21 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+B=$(dirname $B)
+if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
+cd /tmp
+timeout 300 git clone -q https://github.com/zekai12/echo-depth.git
+python -c "import soundfile" 2> /dev/null || timeout 600 pip install -q soundfile
+W=/kaggle/working/ideas; P=/tmp/rooms; mkdir -p $W; export PYTHONUNBUFFERED=1
+echo "Every recording from Berkeley: training on one floor, validation on another part of it, test on a floor that is never heard before"
+timeout 7200 python echo-depth/berkeley_rooms.py --bv1 $B --n 0 --n_val 800 --n_test 1200 --keep_far --workers 8 --out $P
+say "all recordings are ready, $(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free, $(nproc) processor cores"
+echo "16 small sonar layers, four at a time, $MINUTES minutes each. Letters in the names: w walls are mirrors, g louder with distance, h edges of holes left out,"
+echo "c loudness of the pitches varies, r hears the room as a whole, f a band of pitches blanked, a starts from the average room, s rooms stretched"
+OMP_NUM_THREADS=1 timeout 41000 python echo-depth/try_ideas.py --data $P --out $W --minutes $MINUTES --jobs $(nproc) 2>&1 | grep --line-buffered -v "Warning\|warn"
+du -sh $W; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write("export MINUTES=145\n" + run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"

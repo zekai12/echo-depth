@@ -20,6 +20,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from odds import centres
+
 GRID, WIDTH = 16, 256  # tiles per side of the code, numbers per tile
 
 
@@ -145,6 +147,59 @@ class Tidy(nn.Module):
         return self.out(self.up_a(torch.cat([up(y, x), x], 1)))
 
 
+def average_room(maps, K, far, tiles=16):
+    """How often every distance occurs in every tile of many depth maps (in metres, 0 = no reading), as the logarithm of its share: (K, tiles, tiles)."""
+    c, step = centres(K, far)
+    k = ((torch.log(maps.clamp(min=1e-3)) - c[0]) / step).round().clamp(0, K - 1).long()
+    share = torch.stack([F.avg_pool2d(((k == i) & (maps > 0)).float()[:, None], maps.shape[-1] // tiles).mean(0)[0] for i in range(K)])
+    share = share + share.flip(-1)  # and the same for the mirrored rooms
+    share = F.avg_pool1d(share.flatten(1).T[:, None], 3, 1, 1, count_include_pad=False)[:, 0].T.reshape(share.shape)  # neighbouring distances share
+    return torch.log(share / share.sum(0).clamp(min=1e-9) + 1e-3)
+
+
+def share_outside(logits, depth, far):
+    """The share of the odds that lies more than 25% away from the true distance, which is what the score d1 counts. depth in metres, 0 = no reading."""
+    i, j = torch.randint(0, 2, (2,)).tolist()  # every second row and column, like odds_loss
+    logits, depth = logits[..., i::2, j::2], depth[..., i::2, j::2]
+    c, step = centres(logits.shape[1], far)
+    k = (torch.log(depth.clamp(min=1e-3)) - c[0]) / step
+    bins = torch.arange(logits.shape[1], device=logits.device)[None, :, None, None]
+    good = (math.log(1.25) / step + 0.5 - (bins - k).abs()).clamp(0, 1)
+    return (1 - (logits.softmax(1) * good).sum(1, keepdim=True))[depth > 0].mean()
+
+
+class BeforeAfter(nn.Module):
+    """Every moment of the recording also hears what comes before and after it, e.g. the first echo that this one is an echo of.
+    gaps: columns between the moments that each step listens to. 1, 3, 9 together reach 26 columns to both sides. Changes nothing at first."""
+    def __init__(self, c, gaps):
+        super().__init__()
+        self.steps = nn.ModuleList([nn.Sequential(nn.Conv1d(c, c, 5, padding=2 * d, dilation=d, groups=c), nn.Conv1d(c, c, 1), nn.GroupNorm(4, c), nn.GELU()) for d in gaps])
+        self.out = nothing_yet(nn.Conv1d(c, c, 1))
+
+    def forward(self, x):
+        y = x
+        for step in self.steps:
+            y = y + step(y)
+        return x + self.out(y)
+
+
+class More3D(nn.Module):
+    """One more look at the neighbouring tiles and distances. Changes nothing at first."""
+    def __init__(self, c):
+        super().__init__()
+        self.go = nn.Sequential(nn.Conv3d(c, c, 3, padding=1), nn.GroupNorm(4, c), nn.GELU(), nothing_yet(nn.Conv3d(c, c, 3, padding=1)))
+
+    def forward(self, x):
+        return x + self.go(x)
+
+
+def nothing_yet(layer):
+    """A layer that starts by answering zero."""
+    for v in layer.parameters():
+        nn.init.zeros_(v)
+    return layer
+
+
 class Beam(nn.Module):
     """Puts every echo back to the places it can have come from. Sonar and ultrasound machines make their pictures this way (delay
     and sum); here the weights are learned.
@@ -160,16 +215,27 @@ class Beam(nn.Module):
       t0      column of the direct sound in every kind of picture, for pictures 256 columns wide
       per_m   columns per metre of distance in every kind of picture, also for 256 columns
       size    1.5 = one and a half times as many numbers everywhere inside the layer
+      whole   > 0: the layer also hears how the recording sounds as a whole (reverberation, loudness: a corridor sounds unlike an
+              office). So many numbers describe it. They are the same for all places, and they can shift the odds of every distance
+      drop    training: this share of the numbers per place is left out at random, so the layer can't rely on any single one of them
+      room    the odds of the average training room (average_room) as the first guess, which the sound corrects. Without it the
+              layer has no place to keep that the floor is always at the bottom of the picture, because it treats all distances alike
+      bands   how many bands of pitches are kept apart
+      before_after  every moment also hears what comes before and after it (see BeforeAfter), e.g. (1, 3, 9)
+      picture every distance also hears what the whole picture says about it (a corridor has its walls at the same place for many distances)
+      deeper  so many more looks at the neighbouring tiles and distances
+      find_ears  the ears are not exactly where the camera is. The layer learns how far below and ahead of it they sit, and works out all moments from there
       again   training: work the steps in between out again when they are needed, instead of keeping them. Less memory, more time"""
-    def __init__(self, kinds, t0, per_m, bins, far, near=0.2, tiles=16, width=32, hidden=48, last=32, view=(87, 58), walls=0, turn=30.0, size=1.0, again=True):
+    def __init__(self, kinds, t0, per_m, bins, far, near=0.2, tiles=16, width=32, hidden=48, last=32, view=(87, 58), walls=0, turn=30.0, size=1.0, again=True, whole=0, drop=0.0, room=None, bands=16, before_after=(), picture=False, deeper=0, find_ears=False):
         super().__init__()
         width, hidden, last, ear = (4 * round(size * v / 4) for v in (width, hidden, last, 32))
         self.kinds, self.bins, self.tiles, self.width, self.walls, self.again = kinds, bins, tiles, width, walls, again
         turns = torch.deg2rad(torch.linspace(-90, 90, round(180 / turn) + 1))
         self.cases = len(turns) + 2
         conv = lambda i, o, step: [nn.Conv2d(i, o, 3, stride=(step, 1), padding=1), nn.GroupNorm(4, o), nn.GELU()]
-        self.listen = nn.ModuleList([nn.Sequential(*conv(k, ear // 2, 2), *conv(ear // 2, ear, 2), *conv(ear, ear, 2), nn.AdaptiveAvgPool2d((16, None)),
-                                                   nn.Flatten(1, 2), nn.Conv1d(ear * 16, width + walls * self.cases, 1)) for k in kinds])
+        heard = width + walls * self.cases
+        self.listen = nn.ModuleList([nn.Sequential(*conv(k, ear // 2, 2), *conv(ear // 2, ear, 2), *conv(ear, ear, 2 if bands <= 16 else 1), nn.AdaptiveAvgPool2d((bands, None)),
+                                                   nn.Flatten(1, 2), nn.Conv1d(ear * bands, heard, 1), *([BeforeAfter(heard, before_after)] if before_after else [])) for k in kinds])
         step = math.log(far / near) / bins
         z = near * torch.exp(step * (torch.arange(bins) + 0.5))
         g = (torch.arange(tiles) + 0.5) / tiles * 2 - 1
@@ -177,46 +243,99 @@ class Beam(nn.Module):
         slant = (1 + (g[None] * tan[0]) ** 2 + (g[:, None] * tan[1]) ** 2).sqrt()  # distance along the ray / depth
         r = (z[:, None, None] * slant).flatten()
         self.register_buffer("col", torch.stack([(t + m * r + 0.5) / 256 * 2 - 1 for t, m in zip(t0, per_m)]), persistent=False)
+        x, y = (g[None] * tan[0]).expand(tiles, -1), (g[:, None] * tan[1]).expand(-1, tiles)                  # right and down, for 1 m ahead
         if walls:
-            x, y = (g[None] * tan[0]).expand(tiles, -1), (g[:, None] * tan[1]).expand(-1, tiles)              # right and down, for 1 m ahead
             nearest = torch.stack([t.cos() + x * t.sin() for t in turns] + [y, -y])                           # distance of the wall / depth
             d = torch.where(nearest > 0.02, nearest, torch.tensor(-1e4))[:, None] * z[None, :, None, None]    # no such wall: look outside the recording
             self.register_buffer("wall_col", torch.stack([(t + m * d.flatten(1) + 0.5) / 256 * 2 - 1 for t, m in zip(t0, per_m)]), persistent=False)
         self.register_buffer("per_m", torch.tensor(per_m, dtype=torch.float32) / 128, persistent=False)
+        self.ears = nn.Parameter(torch.zeros(2)) if find_ears else None                                       # down and ahead, 1 = 4 m, so that it moves fast enough
+        if find_ears:
+            self.t0, self.columns = t0, per_m
+            self.register_buffer("place", (z[:, None, None, None] * torch.stack([x, y, torch.ones_like(x)])).transpose(0, 1).flatten(1), persistent=False)
+            faces = [[t.sin().item(), 0, t.cos().item()] for t in turns] + [[0, 1, 0], [0, -1, 0]]            # the wall turned by t, floor, ceiling
+            self.register_buffer("faces", torch.tensor(faces, dtype=torch.float32), persistent=False)
         self.late = nn.Parameter(torch.zeros(len(kinds)))  # metres to look later than the geometry says (speaker beside the ears, length of the chirp)
         c = width * len(kinds) + walls * self.cases
         self.dir1, self.dir2 = (nn.Parameter(0.5 * torch.randn(1, k, 1, tiles, tiles)) for k in (c, hidden))  # what is learned per direction
         self.mix1, self.mix2 = nn.Conv3d(c, hidden, 1), nn.Conv3d(hidden, last, 1)
-        self.clean = nn.Sequential(nn.GELU(), Tidy(last))
+        self.clean, self.drop = nn.Sequential(nn.GELU(), *(More3D(last) for _ in range(deeper)), Tidy(last)), nn.Dropout3d(drop)
+        self.picture = nothing_yet(nn.Conv1d(2 * hidden, hidden, 3, padding=1)) if picture else None
+        self.whole = nn.Sequential(nn.Linear(2 * len(kinds) * (width + walls * self.cases), whole), nn.GELU(), nn.Dropout(0.1)) if whole else None
+        self.room = None if room is None else nn.Parameter(room.clone())
+        if whole:
+            self.tell, self.shift = nn.Linear(whole, hidden), nn.Linear(whole, bins)
+            nothing_yet(self.tell), nothing_yet(self.shift)
 
-    def weigh(self, *look):
+    def moments(self):
+        """Column of the echo in every kind of picture: from every place, and from the wall that this place would be a part of."""
+        if self.ears is None:
+            return self.col, self.wall_col if self.walls else None
+        with torch.autocast(self.place.device.type, enabled=False):  # needs all digits
+            ears = 4 * F.pad(self.ears, (1, 0))                                       # right, down, ahead of the camera, in metres
+            to_column = lambda d: torch.stack([(t + m * d + 0.5) / 256 * 2 - 1 for t, m in zip(self.t0, self.columns)])
+            wall = None
+            if self.walls:
+                d = self.faces @ self.place                                           # distance of the wall from the camera, then from the ears
+                there = d > 0.02 * self.place[2]
+                d = d - (self.faces @ ears)[:, None]
+                wall = to_column(torch.where(there & (d > 0), d, torch.full_like(d, -1e4)))
+            return to_column((self.place - ears[:, None]).norm(dim=0)), wall
+
+    def weigh(self, whole, *look):
         v = torch.cat(look, 1).unflatten(2, (self.bins, self.tiles, self.tiles))     # (batch, features, distance, up/down, left/right)
-        v = F.gelu(self.mix1(v * (1 + self.dir1)))
+        v = self.drop(F.gelu(self.mix1(v * (1 + self.dir1)) + whole))
+        if self.picture is not None:
+            v = v + self.picture(torch.cat([v.mean((3, 4)), v.amax((3, 4))], 1))[..., None, None]
         return self.mix2(v * (1 + self.dir2))
 
     def forward(self, x):
         # training with again: keep only what goes from step to step and work the rest out again for the gradients. Same numbers, much less memory
-        do = (lambda f, *v: checkpoint(f, *v, use_reentrant=False, preserve_rng_state=False)) if self.again and torch.is_grad_enabled() else (lambda f, *v: f(*v))
-        look, wall, later = [], 0, self.late * self.per_m
-        for n, (part, listen, col) in enumerate(zip(x.split(self.kinds, 1), self.listen, self.col + later[:, None])):
+        do = (lambda f, *v: checkpoint(f, *v, use_reentrant=False, preserve_rng_state=self.drop.p > 0)) if self.again and torch.is_grad_enabled() else (lambda f, *v: f(*v))
+        look, wall, later, sound = [], 0, self.late * self.per_m, []
+        cols, wall_cols = self.moments()
+        for n, (part, listen, col) in enumerate(zip(x.split(self.kinds, 1), self.listen, cols + later[:, None])):
             f = do(listen, part)[:, :, None]                                         # (batch, width, 1, time)
+            sound += [f.mean((2, 3)), f.amax((2, 3))] if self.whole else []
             at = torch.stack([col, torch.zeros_like(col)], -1)[None, None].expand(len(x), -1, -1, -1)
             look.append(F.grid_sample(f[:, :self.width].float(), at, padding_mode="zeros", align_corners=False)[:, :, 0])
             if self.walls:
                 w = f[:, self.width:].float().unflatten(1, (self.cases, self.walls)).flatten(0, 1)
-                col = (self.wall_col[n] + later[n]).repeat(len(x), 1)[:, None]
+                col = (wall_cols[n] + later[n]).repeat(len(x), 1)[:, None]
                 w = F.grid_sample(w, torch.stack([col, torch.zeros_like(col)], -1), padding_mode="zeros", align_corners=False)
                 wall = wall + w[:, :, 0].unflatten(0, (len(x), self.cases)).flatten(1, 2)
         look += [wall] if self.walls else []
-        return do(self.clean, do(self.weigh, *look))[:, 0]                           # odds: (batch, distance, up/down, left/right)
+        first = 0 if self.room is None else self.room
+        if self.whole is None:
+            return do(self.clean, do(self.weigh, 0, *look))[:, 0] + first               # odds: (batch, distance, up/down, left/right)
+        sound = self.whole(torch.cat(sound, 1))
+        return do(self.clean, do(self.weigh, self.tell(sound)[:, :, None, None, None], *look))[:, 0] + self.shift(sound)[:, :, None, None] + first
+
+
+class Edges(nn.Module):
+    """From 16 x 16 tiles to 64 x 64: every new pixel mixes the odds of the 9 tiles around it, with learned shares, so that edges can be sharp
+    (as in RAFT, Teed and Deng 2020). At first it does the same as smooth (bilinear) enlarging."""
+    def __init__(self, bins, times=4):
+        super().__init__()
+        self.times, self.share = times, nn.Sequential(nn.Conv2d(bins, 64, 3, padding=1), nn.GELU(), nothing_yet(nn.Conv2d(64, 9 * times ** 2, 1)))
+        at = (torch.arange(times) + 0.5) / times - 0.5
+        w = (1 - (at[:, None] - torch.arange(-1, 2)).abs()).clamp(min=0)                      # share of the tile before, here and after
+        self.share[-1].bias.data = torch.log(torch.einsum("ir,jc->rcij", w, w) + math.exp(-8)).flatten()
+
+    def forward(self, q):
+        B, K, H, W = q.shape
+        m = self.share(q / 5).view(B, 1, 9, self.times ** 2, H, W).softmax(2)
+        near = F.unfold(F.pad(q, (1, 1, 1, 1), mode="replicate"), 3).view(B, K, 9, 1, H, W)
+        return F.pixel_shuffle((m * near).sum(2).flatten(1, 2), self.times)
 
 
 class WithBeam(nn.Module):
     """A U-Net and a beam layer that look at the same sound: their odds are multiplied (the raw numbers added). unet = None: the beam layer alone."""
-    def __init__(self, unet, beam):
+    def __init__(self, unet, beam, edges=None):
         super().__init__()
-        self.unet, self.beam = unet, beam
+        self.unet, self.beam, self.edges = unet, beam, edges
 
     def forward(self, x):
-        out = F.interpolate(self.beam(x), size=x.shape[-2:], mode="bilinear", align_corners=False)
+        out = self.beam(x) if self.edges is None else self.edges(self.beam(x))
+        out = F.interpolate(out, size=x.shape[-2:], mode="bilinear", align_corners=False)
         return out if self.unet is None else out + self.unet(x)
