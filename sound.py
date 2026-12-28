@@ -2,7 +2,8 @@
 all of the pixels, get a quarter of the columns. Here the same recordings can be
   * lined up: every recording is shifted so that the direct sound (speaker straight to the ears) starts at the same moment
   * looked at from closer: a second spectrogram of the first metres only, with finer time steps
-  * compared between the ears: for every moment, which delay between left and right fits best (GCC-PHAT). The delay says left or right."""
+  * compared between the ears: for every moment, which delay between left and right fits best (GCC-PHAT). The delay says left or right
+  * evened out: sound spreads, so echoes from far away are weak. As in sonar and ultrasound machines, the volume goes up with time (gain)"""
 import os
 
 import numpy as np
@@ -93,6 +94,13 @@ def spectrogram(wave, metres=30.0, start=0, win=64, size=None):
                    center=True, pad_mode="reflect", return_complex=True).abs()
     x = x.reshape(*wave.shape[:-1], *x.shape[1:])
     return x if size is None else F.adaptive_avg_pool2d(x, size)
+
+
+def gain(x, metres, start, zero, power=1.0):
+    """The columns of a spectrogram of the first `metres` (see cut), each multiplied by its distance to this power. The echo of a wall gets
+    weaker with the distance, that of a small thing with its square. zero: sample where the direct sound starts."""
+    r = (torch.linspace(0, start + 2 * metres / SPEED * SR, x.shape[-1], device=x.device) - zero) / SR * SPEED / 2
+    return x * r.clamp(min=0.5) ** power
 
 
 def delays(wave, metres=8.0, start=0, win=192, fine=4, flat=1.0):

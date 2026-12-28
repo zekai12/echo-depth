@@ -19,16 +19,18 @@ guard () {  # keeps an eye on the computer's memory: if it gets nearly full, the
 guard & trap "kill $! 2> /dev/null || true" EXIT
 GO="python echo-depth/train_bv2.py --authors_code $AC --data $P --share /tmp/share --fresh --max_depth 12 --bins 64 --workers 4 --epoch_size 8000 --epochs 999 --cosine_time --tta --adapt --save_preds --mirror_aug --freq_mask 48"
 NEW="--line_up --views 13,6 --delay 6 --view 85,54"
-run () {  # x: best recipe, new: new inputs, beam: new inputs and sonar layer, geo: sonar layer alone. MINUTES per run, the learning rate falls to zero over that time
+run () {  # x: best recipe, beam: new inputs and sonar layer, geo: sonar layer alone. MINUTES per run, the learning rate falls to zero over that time
+  # letters behind the name: w = the sonar layer knows that walls are mirrors, g = echoes from far away are made louder
   N=$1; K=${N%_s*}; R=0.0003
   case $K in
     x) O="--views 13.5 --arch resnet34";;
-    new) O="$NEW --arch resnet34";;
-    beam) O="$NEW --arch resnet34 --beam";;
-    geo) O="$NEW --arch beam --beam"; R=0.001;;
+    beam*) O="$NEW --arch resnet34 --beam";;
+    geo*) O="$NEW --arch beam --beam"; R=0.001;;
   esac
+  case $K in beam*w*|geo*w*) O="$O --walls 8";; esac
+  case $K in beam*g|geo*g) O="$O --gain 1";; esac
   B=$(date +%s)
-  for TRY in "--amp --batch_size 64" "--batch_size 64" "--batch_size 32"; do
+  for TRY in "--faster --amp --batch_size 64" "--amp --batch_size 64" "--batch_size 64" "--batch_size 32"; do
     if [ $(( $(date +%s) - START )) -gt $LAST ]; then say "SKIPPED $N, out of time"; break; fi
     if timeout $(( MINUTES * 60 + 3000 )) $GO $O --max_minutes $MINUTES --lr $R $TRY --seed ${N##*_s} --out $T/$N > $W/$N.log 2>&1; then
       say "$N done in $(( ($(date +%s) - B) / 60 )) min ($(grep -c '^epoch' $W/$N.log) x 8000 recordings), best val d1 $(awk '/^epoch/ {for (i = 1; i < NF; i++) if ($i == "d1" && $(i + 1) > b) b = $(i + 1)} END {print b}' $W/$N.log), test d1 alone and with mirror: $(awk '/best val epoch/ {printf "%s ", $(NF - 2)}' $W/$N.log)"; break
@@ -42,19 +44,24 @@ run () {  # x: best recipe, new: new inputs, beam: new inputs and sonar layer, g
   fi
 }
 export -f run say; export AC T W P GO NEW START MINUTES=110 LAST=27000
-JOBS="beam_s0 x_s0 geo_s0 new_s0 beam_s1 x_s1 geo_s1 beam_s2"
+JOBS="geowg_s0 x_s0 beamwg_s0 geo_s0 geow_s0 geog_s0 beamwg_s1 geowg_s1"
 echo $JOBS | tr ' ' '\n' | xargs -P 2 -n 1 --process-slot-var=CUDA_VISIBLE_DEVICES bash -c 'run $0' || true
-say "training finished, never less than $(sort -n $T/memory.txt | head -1) GB of the computer's memory was free"
+say "training finished, never less than $(awk 'NR == 1 || $1 < m {m = $1} END {print m}' $T/memory.txt) GB of the computer's memory was free"
 grep -h "most GPU memory\|^lined up\|^beam layer," $W/*.log | sort | uniq -c || true
 grep -h "dummy:" $W/*_s0.log | tr -s ' ' | sort -u || true
 G=""; MIX=""
 for K in $(echo $JOBS | tr ' ' '\n' | sed 's/_s.*//' | awk '!n[$0]++'); do G="$G --group $K $(echo $JOBS | tr ' ' '\n' | grep "^${K}_s" | sed "s|^|$T/|" | tr '\n' ' ')"; MIX="$MIX+$K"; done
 echo "PUBLISHED FOR THIS TEST SET: U-Net d1 0.508, RMSE 1.336 (Brunetto et al. 2023); V2E-CCL d1 0.569 (Ismail et al. 2026)"
-timeout 5400 python echo-depth/compare_bv2.py --authors_code $AC --data $P --max_depth 12 --back 0 $G --mix all=${MIX#+} --ways "mirror, likeliest" "mirror, average" --save $W/teams \
-  --vs new-x beam-new beam-x geo-x all-beam 2>&1 | grep -v "Warning\|thresh =\|log_10 =\|return " || echo "COMPARISON FAILED, the models are saved"
-BEST=$(python -c "import json; t = json.load(open('$W/teams/teams.json')).values(); print(*max(t, key=lambda x: x['val_d1'])['runs'])") || BEST=""
-say "pictures of the best team by validation: $BEST"
-timeout 1800 python echo-depth/gallery_bv2.py --authors_code $AC --data $P --berkeley --runs $BEST --out $W/gallery 2>&1 | grep -v Warning || echo "PICTURES FAILED, the models are saved"
+timeout 5400 python echo-depth/compare_bv2.py --authors_code $AC --data $P --max_depth 12 --back 0 $G --mix all=${MIX#+} wg=geowg+beamwg apart=x+geowg --ways "mirror, likeliest" "mirror, average" --save $W/teams \
+  --vs geow,geowg-geo,geog geog,geowg-geo,geow geo-x geowg-x beamwg-x beamwg-geowg beamwg-apart 2>&1 | grep -v "Warning\|thresh =\|log_10 =\|return " || echo "COMPARISON FAILED, the models are saved"
+read -r TEAM BEST < <(python -c "import json; t = json.load(open('$W/teams/teams.json')); k = max(t, key=lambda n: t[n]['val_d1']); print(k, *t[k]['runs'])") || true
+say "best team by validation: $TEAM = $BEST"
+timeout 1500 python echo-depth/diagnose_bv2.py $AC $P $W/teams/$TEAM --max_depth 12 --layout --every 5 2>&1 | grep -v Warning || echo "DIAGNOSIS FAILED, the models are saved"
+say "the same team with flat walls, floor and ceiling"
+timeout 1800 python echo-depth/flat_walls.py --authors_code $AC --data $P --runs $BEST --max_depth 12 --view 85,54 --out $W/flat 2>&1 | grep -v Warning || echo "FLAT WALLS FAILED, the models are saved"
+FLAT=(); if [ -f $W/flat/test_preds.npy ]; then FLAT=(--new_runs $W/flat --new_name "with flat walls"); fi
+say "pictures of that team"
+timeout 1800 python echo-depth/gallery_bv2.py --authors_code $AC --data $P --berkeley --runs $BEST "${FLAT[@]}" --out $W/gallery 2>&1 | grep -v Warning || echo "PICTURES FAILED, the models are saved"
 du -sh $W; say "ALL DONE"; touch /tmp/finished
 '''
 open("/tmp/run.sh", "w").write(run)

@@ -1,4 +1,4 @@
-"""The best team of finished models, chosen on the validation set only. CPU only, a few minutes.
+"""The best team of finished models, chosen on the validation set only. A few minutes, on a CPU for the 584 Paris test recordings.
 
 Many models that make different mistakes are better together, but adding a weak model can also hurt. Ensemble selection (Caruana et al.,
 ICML 2004): start with nothing, add the model that helps the team most, repeat. A model may be added more than once, so good models
@@ -30,6 +30,7 @@ p.add_argument("--data", required=True)
 p.add_argument("--runs", nargs="+", required=True, help="finished --bins runs that may join the team")
 p.add_argument("--base", nargs="+", required=True, help="the team to beat")
 p.add_argument("--out", required=True)
+p.add_argument("--max_depth", type=float, default=30.0, help="the --max_depth of the runs")
 p.add_argument("--rounds", type=int, default=20, help="how often the choice is repeated with another half of the validation set")
 a = p.parse_args()
 torchaudio.load = lambda f: (torch.zeros(2, 7782), 44100)  # the authors' dataset also reads the sound, which is not needed here
@@ -37,7 +38,8 @@ sys.path.insert(0, a.authors_code)
 from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
 from odds import decide, decide_cpu  # noqa: E402
 
-FAR = 30.0
+FAR = a.max_depth
+dev = "cuda" if torch.cuda.is_available() else "cpu"
 t0 = time.time()
 os.makedirs(a.out, exist_ok=True)
 cfg = NS(dataset=NS(dataset_dir=a.data, audio_format="waveform", preprocess="resize", depth_norm=True, images_size=256, max_depth=FAR))
@@ -72,7 +74,7 @@ def saved(run, kind):
         for end in ("", ".gz"):
             f = os.path.join(run, f"{q}_odds{kind}.npy{end}")
             if q not in out and os.path.exists(f):
-                out[q] = torch.from_numpy(np.load(gzip.open(f) if end else f))
+                out[q] = np.load(gzip.open(f)) if end else np.load(f, mmap_mode="r")  # mmap: read from disk when needed
     return out if len(out) == 2 else None
 
 
@@ -91,7 +93,7 @@ print(f"{len(runs)} models may join, {len(depth['val'])} validation and {len(dep
 
 def logs(x, size=None):
     """Saved odds as logs of probabilities, like unpack in odds.py."""
-    q = (x.float() / 255) ** 2
+    q = (torch.from_numpy(np.array(x)).to(dev if size else "cpu").float() / 255) ** 2
     if size:
         q = F.interpolate(q, size=(size, size), mode="bilinear", align_corners=False)
     return torch.log((q / q.sum(1, keepdim=True).clamp(min=1e-9)).clamp(min=1e-4))
@@ -104,7 +106,7 @@ def right(pred, true):
 
 
 # ---- choose the team: 16 x 16 points per picture are enough for that ----
-L = torch.stack([torch.cat([logs(b[:, :, 2::4, 2::4]) for b in x["val"].split(64)]) for x in odds])
+L = torch.stack([torch.cat([logs(x["val"][i:i + 64, :, 2::4, 2::4]) for i in range(0, len(x["val"]), 64)]) for x in odds])
 few = depth["val"][:, 10::16, 10::16]
 
 
@@ -143,15 +145,15 @@ def predict(w):
     """Depth maps of a team for the test set: the likeliest and the average distance."""
     likeliest, average = [], []
     for i in range(len(depth["test"])):
-        m = sum(v * logs(x["test"][i:i + 1], 256) for v, x in zip(w, odds) if v > 0).softmax(1)
-        likeliest.append(decide_cpu(m, FAR)[:, 0]); average.append(decide(m, FAR, "average")[:, 0])
+        m = sum(v.item() * logs(x["test"][i:i + 1], 256) for v, x in zip(w, odds) if v > 0).softmax(1)
+        likeliest.append((decide(m, FAR) if dev == "cuda" else decide_cpu(m, FAR))[:, 0].cpu()); average.append(decide(m, FAR, "average")[:, 0].cpu())
     return torch.cat(likeliest), torch.cat(average)
 
 
 def packed(w, q):
     """The odds of a team in the small format in which train_bv2.py saves them."""
     m = (sum(v * logs(x[q][i:i + 32]) for v, x in zip(w, odds) if v > 0).softmax(1) for i in range(0, len(depth[q]), 32))
-    return torch.cat([(b.sqrt() * 255).round().to(torch.uint8) for b in m]).numpy()
+    return np.concatenate([(b.sqrt() * 255).round().to(torch.uint8).numpy() for b in m])
 
 
 true, ok = depth["test"], depth["test"] > 0
