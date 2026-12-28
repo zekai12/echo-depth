@@ -1,0 +1,66 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+B=$(dirname $B)
+test "$(nvidia-smi -L | wc -l)" = 2 || { echo "WRONG ACCELERATOR: choose GPU T4 x2"; exit 1; }
+cd /tmp
+timeout 600 pip install -q segmentation-models-pytorch
+timeout 600 python -c "import segmentation_models_pytorch as smp; smp.encoders.get_encoder('resnet34', in_channels=2, weights='imagenet'); print('pretrained resnet34 ready')" 2>&1 | tail -1
+for U in AmandineBtto/Batvision-Dataset zekai12/echo-depth; do timeout 300 git clone -q https://github.com/$U.git; done
+AC=/tmp/Batvision-Dataset/UNetSoundOnly; T=/tmp/runs; W=/kaggle/working/berkeley; P=/tmp/rooms; mkdir -p $T $W $P/small/Berkeley
+timeout 3000 python echo-depth/berkeley_rooms.py --bv1 $B --n 8000 --workers 16 --out $P/big
+for X in audio depth val.csv test.csv; do ln -sfn $P/big/Berkeley/$X $P/small/Berkeley/$X; done
+awk 'NR == 1 || NR % 4 == 2' $P/big/Berkeley/train.csv > $P/small/Berkeley/train.csv
+python - $P/big/Berkeley/test.csv $B/test.csv << 'END'
+import sys, numpy as np, pandas as pd
+ours, theirs = (pd.read_csv(f) for f in sys.argv[1:])  # which walk of the robot does every test recording belong to? For honest error bars
+walk = theirs["depth path"].str.rsplit("/", n=1).str[0].iloc[np.unique(np.linspace(0, len(theirs) - 1, min(len(ours), len(theirs))).round().astype(int))].values
+ours["time"] = 1e6 * pd.factorize(walk)[0] + pd.Series(walk).groupby(walk).cumcount().values
+ours.to_csv(sys.argv[1], index=False)
+print(f"test: {len(ours)} recordings from {len(set(walk))} walks on another floor")
+END
+say "training starts, small training set: $(($(wc -l < $P/small/Berkeley/train.csv) - 1)) recordings, about as many as there are from Paris"
+guard () {  # keeps an eye on the computer's memory: if it gets nearly full, the largest run stops instead of everything
+  while sleep 5; do
+    M=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo); echo $M >> $T/memory.txt
+    if [ $M -lt 2 ]; then V=$(ps -eo pid,rss,args --sort=-rss | awk '$4 ~ /train_bv2/ && !n++ {print $1}'); say "MEMORY NEARLY FULL, stopping the largest run"; if [ -n "$V" ]; then kill $V || true; fi; sleep 60; fi
+  done
+}
+guard & trap "kill $! 2> /dev/null || true" EXIT
+GO="python echo-depth/train_bv2.py --authors_code $AC --bins 64 --workers 2 --tta --save_preds --cache --mirror_aug --freq_mask 48"
+NEW="--line_up --views 30,8 --delay 8"
+run () {  # x: best model so far, new: new inputs, beam: new inputs and sonar layer, geo: sonar layer alone, big...: four times as many recordings
+  N=$1; K=${N%_s*}; R=0.0003; X="--data $P/small --epochs 40 --patience 12 --max_minutes 60"
+  case $K in
+    *x) O="--arch resnet34";;
+    *new) O="$NEW --arch resnet34";;
+    *beam) O="$NEW --arch resnet34 --beam";;
+    *geo) O="$NEW --arch beam --beam"; R=0.001;;
+  esac
+  case $K in big*) exec 9> $T/big.lock; flock 9; X="--data $P/big --epochs 12 --max_minutes 75";; esac  # one at a time, they need a lot of memory
+  B=$(date +%s)
+  for TRY in "--amp --batch_size 64 --lr $R" "--batch_size 64 --lr $R" "--batch_size 32 --lr $R"; do
+    if [ $(( $(date +%s) - START )) -gt 14400 ]; then say "SKIPPED $N, nothing new starts after 4 hours"; break; fi
+    if timeout 6000 $GO $O $X $TRY --seed ${N##*_s} --out $T/$N > $W/$N.log 2>&1; then
+      say "$N done in $(( ($(date +%s) - B) / 60 )) min, best val d1 $(awk '/^epoch/ {for (i = 1; i < NF; i++) if ($i == "d1" && $(i + 1) > b) b = $(i + 1)} END {print b}' $W/$N.log), test d1 alone and with mirror: $(awk '/best val epoch/ {printf "%s ", $(NF - 2)}' $W/$N.log)"; break
+    fi
+    say "FAILED $N ($TRY): $(tail -1 $W/$N.log)"; rm -rf "${T:?}/${N:?}"
+  done
+  rm -f $T/$N/last.pt
+  if [ -f $T/$N/test_results.csv ]; then mkdir -p $W/$N; cp $T/$N/best.pt $T/$N/*.json $T/$N/*.csv $W/$N/; fi
+}
+export -f run say; export AC T W P GO NEW START
+echo biggeo_s0 x_s0 new_s0 beam_s0 geo_s0 bigx_s0 x_s1 beam_s1 bigbeam_s0 new_s1 geo_s1 \
+  | tr ' ' '\n' | xargs -P 2 -n 1 --process-slot-var=CUDA_VISIBLE_DEVICES bash -c 'run $0' || true
+say "training finished, never less than $(sort -n $T/memory.txt | head -1) GB of the computer's memory was free"
+grep -h "most GPU memory\|^lined up\|^beam layer," $W/*.log | sort | uniq -c || true
+grep -h "dummy:" $W/x_s0.log || true
+G=""; for K in x new beam geo; do G="$G --group $K $T/${K}_s0 $T/${K}_s1"; done; for K in bigx bigbeam biggeo; do G="$G --group $K $T/${K}_s0"; done
+timeout 2400 python echo-depth/compare_bv2.py --authors_code $AC --data $P/big --back 0 $G --vs new-x beam-new beam-x geo-x bigx-x bigbeam-bigx biggeo-bigx 2>&1 \
+  | grep -v "Warning\|thresh =\|log_10 =\|return " || echo "COMPARISON FAILED, the models are saved"
+du -sh $W; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write(run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"
