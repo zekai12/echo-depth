@@ -19,11 +19,11 @@ START = 100    # lined up recordings: the direct sound starts at this sample
 REACH = 40     # largest delay between the ears that is looked at, in samples (0.9 ms; 23 cm between the ears are 0.7 ms)
 
 
-def load(root, rows):
+def load(root, rows, keep=KEEP):
     """All recordings of a table: (recordings, 2 ears, samples), short ones filled up with silence."""
-    wave = torch.zeros(len(rows), 2, KEEP)
+    wave = torch.zeros(len(rows), 2, keep)
     for i, (folder, name) in enumerate(zip(rows["audio path"], rows["audio file name"])):
-        w = sf.read(os.path.join(root, folder, name), dtype="float32", always_2d=True)[0].T[:, :KEEP]
+        w = sf.read(os.path.join(root, folder, name), dtype="float32", always_2d=True)[0].T[:, :keep]
         wave[i, :, :w.shape[1]] = torch.from_numpy(np.ascontiguousarray(w))
     return wave
 
@@ -89,7 +89,7 @@ def cut(wave, metres, start=0):
 def spectrogram(wave, metres=30.0, start=0, win=64, size=None):
     """Loudness for every pitch and moment, as the authors do it (30 m: window 64, a step of 16 samples). Nearer views take smaller steps."""
     w = cut(wave, metres, start)
-    x = torch.stft(w.reshape(-1, w.shape[-1]), 512, max(1, round(16 * metres / 30)), win, torch.hann_window(win),
+    x = torch.stft(w.reshape(-1, w.shape[-1]), 512, max(1, round(16 * metres / 30)), win, torch.hann_window(win, device=w.device),
                    center=True, pad_mode="reflect", return_complex=True).abs()
     x = x.reshape(*wave.shape[:-1], *x.shape[1:])
     return x if size is None else F.adaptive_avg_pool2d(x, size)
@@ -98,7 +98,7 @@ def spectrogram(wave, metres=30.0, start=0, win=64, size=None):
 def delays(wave, metres=8.0, start=0, win=192, fine=4, flat=1.0):
     """For every moment (columns) and every delay between the ears (rows, left first at the top): how well the two ears fit together."""
     w = cut(wave, metres, start)
-    x = torch.stft(w.reshape(-1, w.shape[-1]), 512, max(1, w.shape[-1] // 512), win, torch.hann_window(win),
+    x = torch.stft(w.reshape(-1, w.shape[-1]), 512, max(1, w.shape[-1] // 512), win, torch.hann_window(win, device=w.device),
                    center=True, pad_mode="reflect", return_complex=True)
     x = x.reshape(len(wave), 2, *x.shape[1:])
     c = x[:, 0] * x[:, 1].conj()
