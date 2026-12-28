@@ -47,6 +47,8 @@ p.add_argument("--mix", nargs="*", default=[], help="NAME=GROUP+GROUP: one ensem
 p.add_argument("--vs", nargs="*", default=[], help="A-B: difference of two groups; A,C-B,D: mean of groups A and C minus mean of B and D")
 p.add_argument("--factors", nargs="*", default=[], metavar="LETTER=NAME", help="options of a designed experiment, e.g. s=stretch m=mixup")
 p.add_argument("--save", default="", help="folder for the depth maps of the ensembles (way *), readable by gallery_bv2.py and analyze_bv2.py")
+p.add_argument("--ways", nargs="*", default=[], help="only these ways to average (see WAYS), for large test sets")
+p.add_argument("--max_depth", type=float, default=30.0, help="the --max_depth of the runs")
 p.add_argument("--back", type=float, default=1.1, help="seconds to look back for the test with earlier echoes (0 = leave it out)")
 a = p.parse_args()
 
@@ -62,7 +64,7 @@ from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
 from utils_criterion import compute_errors  # noqa: E402
 from odds import decide, unpack  # noqa: E402
 
-MAX_D = 30.0
+MAX_D = a.max_depth
 RMSE, D1 = 1, 2  # columns of compute_errors
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 cfg = NS(dataset=NS(dataset_dir=a.data, audio_format="spectrogram", preprocess="resize",
@@ -94,7 +96,12 @@ def truth(csv):
 def hole_free(rows):
     out = []
     for _, r in rows.iterrows():
-        d = np.load(os.path.join(a.data, r["depth path"], r["depth file name"])).astype(np.float32) / 1000
+        d = np.load(os.path.join(a.data, r["depth path"], r["depth file name"]))
+        if d.shape == (256, 256):  # the small Berkeley maps of prepare_bv1.py: the blending is in the files already, so leave out the 2 pixels next to every hole
+            hole = torch.from_numpy(depth == 0)[:, None]
+            near = torch.cat([torch.nn.functional.max_pool2d(h.float(), 5, 1, 2)[:, 0] for h in hole.split(64)]).numpy() > 0
+            return np.where(near, 0, depth)
+        d = d.astype(np.float32) / 1000
         d = torch.from_numpy(np.minimum(d, MAX_D))[None, None]
         out.append(torch.nn.functional.interpolate(d, size=(256, 256), mode="nearest")[0, 0].numpy())
     return np.stack(out)
@@ -127,6 +134,8 @@ def edges(pred):
 
 
 WAYS = ("odds, likeliest", "product, likeliest", "odds, average", "mirror, likeliest", "mirror, average", "maps averaged")
+assert set(a.ways) <= set(WAYS), f"--ways can be {WAYS}"
+WAYS = a.ways or WAYS
 
 
 def ensemble(runs, part, look=None, ways=WAYS):
@@ -247,7 +256,7 @@ has_val = [n for n, runs in sets.items() if any(all(here(r, f) for r in runs) fo
 vdepth = truth("val.csv")[1] if has_val else None
 print("\nENSEMBLES (choose by val d1, * = way used below)")
 print(f"  {'ensemble':10s} runs  {'way':19s}  val d1 | test d1  d2     d3     RMSE  | hole-free d1 | edge error, found, right")
-keep, way = {}, {}
+keep, way, teams = {}, {}, {}
 for name, runs in sets.items():
     val = {w: scores(vdepth, m)[:, D1].mean() for w, m in ensemble(runs, "val").items()} if name in has_val else {}
     maps = ensemble(runs, "test")
@@ -263,6 +272,9 @@ for name, runs in sets.items():
     if a.save:
         os.makedirs(os.path.join(a.save, name), exist_ok=True)
         np.save(os.path.join(a.save, name, "test_preds.npy"), (maps[way[name]][:, None] / MAX_D).astype(np.float16))
+        teams[name] = dict(runs=runs, way=way[name], val_d1=val.get(way[name], 0), test_d1=keep[name][:, D1].mean(), test_rmse=keep[name][:, RMSE].mean())
+        with open(os.path.join(a.save, "teams.json"), "w") as f:
+            json.dump(teams, f, indent=1)
 
 if a.vs:
     print("\nDIFFERENCES, first minus second, with 95% intervals (an interval that contains 0 means: not shown to differ)")

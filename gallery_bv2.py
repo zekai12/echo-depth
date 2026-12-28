@@ -1,4 +1,4 @@
-"""Pictures of Paris (BatVision V2) test rooms: what the camera sees against what a model hears.
+"""Pictures of test rooms from Paris (BatVision V2) or Berkeley (V1, --berkeley): what the camera sees against what a model hears.
 
 One model:   photo | true depth | from echoes | error                             gallery.png, gallery_3d.png, .gif, .html
 Two models:  photo | true depth | before | after | how sure | change in error     compare.png, compare_3d.png, .gif, .html
@@ -7,6 +7,7 @@ Uses predictions saved by train_bv2.py --save_preds. Several runs are combined: 
 saved odds (--bins), the odds are multiplied and the likeliest distance is taken, which also tells how sure the model is.
 The rooms are picked at random (seed 0), 2 per location, the same ones for every model, not hand picked.
 In the 3D views the colours come from the camera photo. Only the shape comes from the echoes.
+Our copy of the Berkeley data has no photos, so there the colours show the distance: one random recording from each of 8 walks of the robot.
 The pictures show the true depth straight from the camera file. The scores use the authors' resized version, as in all other results.
 
 Data, loader and metrics: Brunetto et al., IROS 2023, https://github.com/AmandineBtto/Batvision-Dataset (CC BY-SA 4.0).
@@ -24,6 +25,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
 import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
@@ -40,8 +42,9 @@ p.add_argument("--name", default="from echoes", help="title for --runs")
 p.add_argument("--new_name", default="new model", help="title for --new_runs")
 p.add_argument("--out", required=True)
 p.add_argument("--per_location", type=int, default=2)
-p.add_argument("--hfov", type=float, default=87.0, help="horizontal field of view of the depth camera in degrees, for the 3D views only. "
-               "The data page does not state it; a clean wall corner in the test set is a right angle at 85")
+p.add_argument("--berkeley", action="store_true", help="--data was made by berkeley_rooms.py --keep_far, distances up to 12 m")
+p.add_argument("--hfov", type=float, default=0, help="horizontal field of view of the depth camera in degrees, for the 3D views only (0 = 87 for Paris, 85 for Berkeley). "
+               "The data pages do not state it. Paris: a clean wall corner in the test set is a right angle at 85. Berkeley: 85 is what the maker of the ZED camera says for 1280 x 720")
 p.add_argument("--expect_d1", type=float, nargs="*", default=[], help="stop if the test d1 of --runs (and --new_runs) differs from this")
 a = p.parse_args()
 
@@ -56,7 +59,10 @@ from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
 from utils_criterion import compute_errors  # noqa: E402
 from odds import NEAR, centres, decide, unpack  # noqa: E402
 
-MAX_D = 30.0
+MAX_D = 12.0 if a.berkeley else 30.0
+a.hfov = a.hfov or (85.0 if a.berkeley else 87.0)
+PLACE = "BatVision V1 (Berkeley)" if a.berkeley else "BatVision V2 (Paris)"
+dev = "cuda" if torch.cuda.is_available() else "cpu"
 H, W = 360, 640  # size of the pictures; the depth camera has 720 x 1280, the loader squashes that to a 256 x 256 square
 os.makedirs(a.out, exist_ok=True)
 cfg = NS(dataset=NS(dataset_dir=a.data, audio_format="spectrogram", preprocess="resize",
@@ -66,14 +72,15 @@ inst = test.instances.reset_index(drop=True)
 n_all = len(inst)
 gt = np.stack([test[i][1][0].numpy() for i in range(n_all)]) * MAX_D
 loc = inst["depth path"].str.split("/").str[0].values
+if a.berkeley:  # one building, so the walks of the robot take the place of the rooms
+    loc = ("walk " + (pd.to_numeric(inst["time"]) // 1e6 + 1).astype(int).astype(str).str.zfill(2)).values
 
 
 def odds_of(run):
-    for f in ("test_odds.npy", "test_odds.npy.gz"):
+    for f in (("test_odds_mirror.npy", "test_odds_mirror.npy.gz") if a.berkeley else ("test_odds.npy", "test_odds.npy.gz")):
         f = os.path.join(run, f)
         if os.path.exists(f):
-            with (gzip.open if f.endswith("gz") else open)(f, "rb") as fh:
-                return np.load(fh)
+            return np.load(gzip.open(f)) if f.endswith("gz") else np.load(f, mmap_mode="r")
 
 
 def load(runs):
@@ -83,11 +90,11 @@ def load(runs):
         maps, sure = [], []
         c, step = centres(odds[0].shape[1], MAX_D)
         for i in range(0, n_all, 8):
-            m = (sum(torch.log(unpack(q[i:i + 8]).clamp(min=1e-4)) for q in odds) / len(odds)).softmax(1)
+            m = (sum(torch.log(unpack(q[i:i + 8], dev).clamp(min=1e-4)) for q in odds) / len(odds)).softmax(1)
             d = decide(m, MAX_D)
             k = (torch.log(d) - math.log(NEAR)) / step - 0.5                       # position of the picked distance, in bins
-            near = (math.log(1.25) / step + 0.5 - (torch.arange(len(c))[None, :, None, None] - k).abs()).clamp(0, 1)
-            maps.append(d[:, 0].numpy()); sure.append((m * near).sum(1).numpy())   # probability within 25% of the pick
+            near = (math.log(1.25) / step + 0.5 - (torch.arange(len(c), device=dev)[None, :, None, None] - k).abs()).clamp(0, 1)
+            maps.append(d[:, 0].cpu().numpy()); sure.append((m * near).sum(1).cpu().numpy())   # probability within 25% of the pick
         q, s, way = np.concatenate(maps), np.concatenate(sure), "odds multiplied"
     else:
         q = np.mean([np.load(os.path.join(r, "test_preds.npy")).astype(np.float32) for r in runs], axis=0)[:, 0] * MAX_D
@@ -154,16 +161,20 @@ seen = np.mean([camera_depth(i) > 0 for i in range(0, n_all, max(1, n_all // 100
 frame = 1 - F.max_pool2d(1 - torch.from_numpy(seen).float()[None, None], 13, 1, 6)[0, 0].numpy()
 
 rng = np.random.default_rng(0)
-picks = []
-for L in sorted(set(loc)):
+picks, places = [], sorted(set(loc))
+if a.berkeley:
+    places, a.per_location = [places[k] for k in np.unique(np.linspace(0, len(places) - 1, 8).round().astype(int))], 1
+for L in places:
     idx = np.flatnonzero(loc == L)
     picks += [int(i) for i in rng.choice(idx, min(a.per_location, len(idx)), replace=False)]
-photos, true = {i: photo(i) for i in picks}, {i: camera_depth(i) * frame for i in picks}
+true = {i: camera_depth(i) * frame for i in picks}
 far = {i: max(float(np.percentile(true[i][true[i] > 0], 98)), 2.0) for i in picks}  # far end of the scales: 98% of the pixels are nearer
+paint = lambda d, i: (255 * matplotlib.colormaps["viridis"](LogNorm(0.5, max(far[i], 2.5), clip=True)(np.maximum(d, 0.1)))[..., :3]).astype(np.uint8)  # colour by distance
+photos = {i: photo(i) for i in picks} if not a.berkeley else None
 
 # flat pictures
-two = len(models) > 1
-cols = 3 + len(models) + (sure is not None)
+two, first = len(models) > 1, 1 if photos else 0  # first: column of the true depth, after the photo
+cols = 2 + first + len(models) + (sure is not None)
 fig, ax = plt.subplots(len(picks), cols, figsize=(3.6 * cols, 2.3 * len(picks)), layout="constrained", squeeze=False)
 
 
@@ -177,10 +188,11 @@ for row, i in enumerate(picks):
     t = np.where(true[i] > 0, true[i], np.nan)
     kw = dict(cmap="viridis", norm=LogNorm(0.5, max(far[i], 2.5)))  # equal steps in colour = equal factors in distance
     ticks = [m for m in (0.5, 1, 2, 4, 8, 16, 30) if m <= max(far[i], 2.5)]
-    show(row, 0, photos[i], f"{loc[i]} ({i})")
-    for c, (title, z) in enumerate([("true depth", t)] + [(f"{n}: d1 {e[i, 2]:.2f}, RMSE {e[i, 1]:.2f} m", np.where(frame > 0, big(q[i]), np.nan))
-                                                          for n, q, _, e in models], start=1):
-        bar = show(row, c, z, title, dict(ticks=ticks, extend="both") if c == 1 + len(models) else None, **kw)
+    if photos:
+        show(row, 0, photos[i], f"{loc[i]} ({i})")
+    for c, (title, z) in enumerate([("true depth" if photos else f"{loc[i]} ({i}), true depth", t)] + [(f"{n}: d1 {e[i, 2]:.2f}, RMSE {e[i, 1]:.2f} m", np.where(frame > 0, big(q[i]), np.nan))
+                                                          for n, q, _, e in models], start=first):
+        bar = show(row, c, z, title, dict(ticks=ticks, extend="both") if c == first + len(models) else None, **kw)
     bar.ax.set_yticklabels([f"{m:g} m" for m in ticks]); bar.ax.minorticks_off()
     if sure is not None:
         show(row, cols - 2, np.where(frame > 0, big(sure[i]), np.nan), "how sure the model is", dict(format=matplotlib.ticker.PercentFormatter(1.0)), cmap="cividis", vmin=0, vmax=1)
@@ -190,7 +202,8 @@ for row, i in enumerate(picks):
     else:
         show(row, cols - 1, miss[0], "error", dict(extend="max", label="m"), cmap="magma", vmin=0, vmax=5)
 who = f"{a.name}: {len(a.runs)} runs combined" + (f". {a.new_name}: {len(a.new_runs)} runs combined" if two else "")
-fig.suptitle(f"BatVision V2 (Paris), {a.per_location} random test recordings per room. {who}. Blank = no camera reading.", fontsize=12)
+fig.suptitle(f"{PLACE}, " + ("one random test recording from each of 8 walks on a floor that no model has seen" if a.berkeley else f"{a.per_location} random test recordings per room")
+             + f". {who}. Blank = no camera reading.", fontsize=12)
 stem = "compare" if two else "gallery"
 fig.savefig(os.path.join(a.out, stem + ".png"), dpi=80)
 plt.close(fig)
@@ -220,16 +233,20 @@ def look(d, rgb, pivot, turn, tilt, s=1):
     return out
 
 
-rooms = [next(j for j in picks if loc[j] == L) for L in sorted(set(loc))]
+rooms = [next(j for j in picks if loc[j] == L) for L in places]
 shapes = {i: [("true depth (camera)", true[i])] + [(f"{n}: d1 {e[i, 2]:.2f}", big(q[i])) for n, q, _, e in models] for i in rooms}
 shapes = {i: [(n, np.where(d <= 1.2 * far[i], d, 0)) for n, d in s] for i, s in shapes.items()}
 pivot = {i: float(np.median(true[i][true[i] > 0])) for i in rooms}
+if not photos:  # say which walk it is where the photo would have said so
+    shapes = {i: [(f"{loc[i]} ({i}), {s[0][0]}", s[0][1])] + s[1:] for i, s in shapes.items()}
 k = len(shapes[rooms[0]])
-fig, ax = plt.subplots(len(rooms), k + 1, figsize=(4.6 * (k + 1), 2.85 * len(rooms)), layout="constrained", squeeze=False)
+colours = lambda d, i: photos[i] if photos else paint(d, i)
+fig, ax = plt.subplots(len(rooms), k + first, figsize=(4.6 * (k + first), 2.85 * len(rooms)), layout="constrained", squeeze=False)
 for row, i in enumerate(rooms):
-    for c, (title, z) in enumerate([(f"{loc[i]} ({i})", photos[i])] + [(n, look(d, photos[i], pivot[i], 30, 14)) for n, d in shapes[i]]):
+    for c, (title, z) in enumerate(([(f"{loc[i]} ({i})", photos[i])] if photos else []) + [(n, look(d, colours(d, i), pivot[i], 30, 14)) for n, d in shapes[i]]):
         ax[row, c].imshow(z); ax[row, c].set_title(title, fontsize=12); ax[row, c].axis("off")
-fig.suptitle("The same rooms in 3D, seen from the side. The colours come from the photo, the shape from the camera (second column) or from the echoes.", fontsize=13)
+fig.suptitle("The same rooms in 3D, seen from the side. " + ("The colours come from the photo, the shape from the camera (second column) or from the echoes." if photos
+             else "The colours show the distance."), fontsize=13)
 fig.savefig(os.path.join(a.out, stem + "_3d.png"), dpi=80)
 plt.close(fig)
 print(f"saved {stem}_3d.png", flush=True)
@@ -237,17 +254,18 @@ print(f"saved {stem}_3d.png", flush=True)
 steps, s = 24, 3
 h, w = H // s, W // s
 font = ImageFont.load_default(size=14)
-page = Image.new("RGB", ((k + 1) * (w + 4), len(rooms) * (h + 24)), "white")
+page = Image.new("RGB", ((k + first) * (w + 4), len(rooms) * (h + 24)), "white")
 for row, i in enumerate(rooms):
-    for c, title in enumerate([loc[i]] + [n for n, _ in shapes[i]]):
+    for c, title in enumerate(([loc[i]] if photos else []) + [n for n, _ in shapes[i]]):
         ImageDraw.Draw(page).text((c * (w + 4) + 6, row * (h + 24) + 3), title, "black", font)
-    page.paste(Image.fromarray(photos[i][::s, ::s]), (0, row * (h + 24) + 22))
+    if photos:
+        page.paste(Image.fromarray(photos[i][::s, ::s]), (0, row * (h + 24) + 22))
 frames = []
 for n in range(steps):
     page = page.copy()
     for row, i in enumerate(rooms):
-        for c, (_, d) in enumerate(shapes[i], start=1):
-            page.paste(Image.fromarray(look(d, photos[i], pivot[i], 32 * math.sin(2 * math.pi * n / steps), 12, s)), (c * (w + 4), row * (h + 24) + 22))
+        for c, (_, d) in enumerate(shapes[i], start=first):
+            page.paste(Image.fromarray(look(d, colours(d, i), pivot[i], 32 * math.sin(2 * math.pi * n / steps), 12, s)), (c * (w + 4), row * (h + 24) + 22))
     frames.append(page.quantize(96, dither=Image.Dither.NONE))
 frames[0].save(os.path.join(a.out, stem + "_3d.gif"), save_all=True, append_images=frames[1:], duration=110, loop=0)
 print(f"saved {stem}_3d.gif", flush=True)
@@ -267,15 +285,14 @@ def limits(i):
 
 
 data = [dict(name=f"{loc[i]} (test recording {i})", **limits(i),
-             photo=[f"#{r:02x}{g:02x}{b:02x}" for r, g, b in photos[i][::s, ::s].reshape(-1, 3)],
+             photo=[f"#{r:02x}{g:02x}{b:02x}" for r, g, b in photos[i][::s, ::s].reshape(-1, 3)] if photos else [],
              views=[dict(title=n, d=[round(float(m), 2) for m in d[::s, ::s].ravel()]) for n, d in shapes[i]]) for i in rooms]
 page = """<!doctype html><html><head><meta charset="utf-8"><title>Echo to depth in 3D</title>
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script></head><body style="font-family:sans-serif;margin:24px">
-<h2>BatVision V2 (Paris): true depth against depth from echoes</h2>
-<p>One random test recording per room. Drag to rotate (all views turn together), scroll to zoom. WHO. The colours come from the camera photo,
-only the shape comes from the echoes. Points far beyond the end of the room are left out. Assumes a field of view of HFOV degrees, so use it for looking, not for measuring.
+<h2>PLACE: true depth against depth from echoes</h2>
+<p>One random test recording per room. Drag to rotate (all views turn together), scroll to zoom. WHO. COLOURS Points far beyond the end of the room are left out. Assumes a field of view of HFOV degrees, so use it for looking, not for measuring.
 Data: Brunetto et al., CC BY-SA 4.0.</p>
-<p>Room: <select id="room"></select> Colours: <select id="paint"><option value="photo">from the photo</option><option value="far">by distance</option></select></p>
+<p>Room: <select id="room"></select> Colours: <select id="paint">PAINT<option value="far">by distance</option></select></p>
 <div id="view" style="height:600px"></div>
 <script>
 const rooms = DATA, H = ROWS, W = COLS, F = FOCAL;  // F: focal length in grid steps
@@ -315,7 +332,8 @@ el('room').onchange = el('paint').onchange = draw;
 draw();
 </script></body></html>"""
 h, w = U[::s, ::s].shape
-for key, value in dict(WHO=who, HFOV=f"{a.hfov:.0f}", DATA=json.dumps(data, separators=(",", ":")), ROWS=h, COLS=w, FOCAL=round(f / s, 3)).items():
+for key, value in dict(PLACE=PLACE, WHO=who, COLOURS="The colours come from the camera photo, only the shape comes from the echoes." if photos else "The colours show the distance.",
+                       PAINT='<option value="photo">from the photo</option>' if photos else "", HFOV=f"{a.hfov:.0f}", DATA=json.dumps(data, separators=(",", ":")), ROWS=h, COLS=w, FOCAL=round(f / s, 3)).items():
     page = page.replace(key, str(value), 1)
 with open(os.path.join(a.out, stem + "_3d.html"), "w") as fh:
     fh.write(page)
