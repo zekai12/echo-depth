@@ -7,12 +7,12 @@ recording, so that the network can't rely on it and learns what is always true: 
 ("domain randomisation", Tobin et al. 2017, arXiv 1703.06907).
 
 A room is a box, half of the time with an open door to a second one, with boxes and columns in it. For a random place in it:
-  depth map   from rays through every pixel, for the depth camera of the real recordings (RealSense D455, 87 x 58 degrees)
+  depth map   from rays through every pixel, for the depth camera of the real recordings (--view, normally the RealSense D455 of Paris)
   echoes      1. mirror images: a flat wall acts like a mirror for sound, so every wall, edge and corner sends back one clear echo,
                  also after several bounces (image source method, Allen and Berkley 1979)
               2. scattering: 1,500 rays in all directions, each sends back a weak echo from where it hits
               Every echo arrives at each ear at its own time and is filtered by an ear shape made up for this recording
-  recording   the real direct sound of the Paris recordings (rig.npz from listen_bv2.py), the echoes and noise
+  recording   the real direct sound of the recordings (rig.npz from listen_bv2.py), the echoes and noise
 The files have the layout of BatVision V2, so train_bv2.py reads them like the real ones: train there, then --init with the result.
 """
 import argparse
@@ -30,13 +30,16 @@ p = argparse.ArgumentParser()
 p.add_argument("--out", required=True)
 p.add_argument("--rig", default="", help="rig.npz from listen_bv2.py; without it a perfect speaker and microphone")
 p.add_argument("--n", type=int, default=8000, help="recordings; a tenth of them goes to val and a tenth to test")
+p.add_argument("--view", default="87,58", help="field of view of the depth camera in degrees: 87,58 = Paris, 85,54 = Berkeley")
+p.add_argument("--ears", default="0.16,0.22", help="shortest and longest distance between the ears in metres, drawn for every recording (Berkeley: 0.21,0.26)")
 p.add_argument("--poses", type=int, default=4, help="recordings per room")
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--workers", type=int, default=4)
 a = p.parse_args()
 
 SR, C, N, START, SIDE = 44100, 340.0, 9000, 330, 96
-TAN = np.tan(np.radians([87 / 2, 58 / 2]))
+TAN = np.tan(np.radians([float(v) / 2 for v in a.view.split(",")]))
+EARS = [float(v) for v in a.ears.split(",")]
 g = (np.arange(SIDE) + 0.5) / SIDE * 2 - 1
 CAMERA = np.stack([*(q * t for q, t in zip(np.meshgrid(g, g), TAN)), np.ones((SIDE, SIDE))], -1).reshape(-1, 3)  # x right, y down, z ahead
 k = np.arange(1500) + 0.5
@@ -167,7 +170,7 @@ def listen(rng, pos, yaw, room):
     back = rng.uniform(0.1, 0.6)
     loud = 2 * near * loud * (back + (1 - back) * (1 + way[:, 2]) / 2)                    # the speaker faces ahead
     # ears: a place each, and a filter that depends on the direction (12 steps up/down, 3 steps left/right)
-    ears = rng.uniform(0.16, 0.22) / 2
+    ears = rng.uniform(*EARS) / 2
     high = np.degrees(np.arcsin(np.clip(-way[:, 1], -1, 1)))
     group = np.clip((high + 90) // 15, 0, 11).astype(int) * 3 + np.digitize(way[:, 0], [-0.33, 0.33])
     mid, side = -82.5 + 15 * (np.arange(36) // 3), np.arange(36) % 3 - 1
@@ -223,6 +226,11 @@ def calibrate():
     at = slice(int((sound.START + 2 * 1.5 / C * SR) / 64), int((sound.START + 2 * 4 / C * SR) / 64) + 1)
     more = 10 * np.log10(clean(FADE)[2:4, at].mean() / clean(ours)[2:4, at].mean())
     GAIN *= 10 ** (more / 20)
+    real = lambda x: 10 * np.log10(clean(x)) - 10 * np.log10(clean(FADE)[2:4, at].mean())  # 0 dB = the real echoes between 1.5 and 4 m, 4 to 14 kHz
+    both, col = (real(FADE), real(ours) + more), [int((sound.START + 2 * m / C * SR) / 64) for m in (1, 2, 3, 4, 6, 8, 12)]
+    print("loudness of the echoes in dB, real / simulated    " + "".join(f"{m:>11d} m" for m in (1, 2, 3, 4, 6, 8, 12)))
+    for n, (lo, hi) in enumerate(sound.BANDS):
+        print(f"  {lo / 1000:4.1f} to {hi / 1000:4.1f} kHz                               " + "".join(f"{both[0][n, k]:5.0f} / {both[1][n, k]:4.0f}".rjust(13) for k in col))
     return more
 
 

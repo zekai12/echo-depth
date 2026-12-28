@@ -1,19 +1,19 @@
-"""What is in the sound? Checks the Paris (BatVision V2) recordings themselves. No network, no GPU.
+"""What is in the sound? Checks the recordings themselves (Paris, or Berkeley from berkeley_rooms.py). No network, no GPU.
 
 A. START   Do all recordings start at the same moment? Two recordings taken right after each other show nearly the same view, so they should
            match sample by sample. The shift that fits best shows how much the start jitters, per ear and between the ears.
 B. FINDERS Which rule finds the direct sound (from the speaker straight to the ear) reliably? Between two such recordings its
            answer has to move by exactly the shift from A. "never move" is one of the rules: it wins if there is no jitter.
 C. ECHOES  How long does the recording tell something about the room? As long as two such recordings are more alike than two others.
-D. FORMS   Which form of the sound says most about the room? A quick model without a network (kernel ridge regression, mirrored rooms
+D. RIG     What a simulator needs to know to sound like this microphone and speaker: the average direct sound, how fast the echoes fade,
+           the background noise, how loud the echoes are next to the direct sound. Printed, and saved in rig.npz.
+E. FORMS   Which form of the sound says most about the room? A quick model without a network (kernel ridge regression, mirrored rooms
            added) goes from each form to a 32 x 32 depth map. Choose by val d1. A form that wins here does not have to win in a network.
-E. DATA    The best form with a quarter, half and all of the training recordings: would more recordings help?
-F. PLACE   Does the sound say where things are, as geometry predicts? A wall at distance r and to the left sends its echo back after
+F. DATA    The best form with a quarter, half and all of the training recordings: would more recordings help?
+G. PLACE   Does the sound say where things are, as geometry predicts? A wall at distance r and to the left sends its echo back after
            2 r / (speed of sound), and it reaches the left ear first. So for every point of the true depth map we know the moment and the delay
            at which its echo should sit in the recording. We look there, and for comparison with the sound of other recordings and with the
            ears swapped. The ear distance and time offset that fit best are found on the training recordings and scored on val and test.
-G. RIG     What a simulator needs to know to sound like this microphone and speaker: the average direct sound, how fast the echoes fade,
-           the background noise, how loud the echoes are next to the direct sound. Printed, and saved in rig.npz.
 Also draws the forms for a few recordings (listen.png).
 
 Data, loader and metrics: Brunetto et al., IROS 2023, https://github.com/AmandineBtto/Batvision-Dataset (CC BY-SA 4.0).
@@ -38,6 +38,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--authors_code", required=True)
 p.add_argument("--data", required=True)
 p.add_argument("--out", default=".")
+p.add_argument("--view", default="87,58", help="field of view of the depth camera in degrees: 87,58 = Paris, 85,54 = Berkeley")
 a = p.parse_args()
 torchaudio.load = lambda f: (torch.from_numpy(np.ascontiguousarray(sf.read(f, dtype="float32", always_2d=True)[0].T)), 44100)
 sys.path.insert(0, a.authors_code)
@@ -156,6 +157,29 @@ print("\nC. ECHOES: agreement of the log spectrograms, average recording taken o
 print("  distance           " + "".join(f"{m:5g} m" for m in reach))
 print("  right after another" + "".join(f"{pair[k]:7.2f}" for k in at) + "\n  any two recordings " + "".join(f"{other[k]:7.2f}" for k in at), flush=True)
 
+S = sound.START
+print("\nD. RIG: numbers for a simulator")
+own = sound.line_up(wave, sound.starts(quiet, form)) if "match" in best else line  # each ear by itself, so that the average is sharp
+size = own[..., S:S + 200].norm(dim=-1).clamp(min=1e-9)
+pulse = (own[tr][..., S - 32:S + 352] / size[tr][..., None]).median(0).values  # typical direct sound per ear, 32 samples before its start to 8 ms after
+heard = ((own.abs().amax(1) > 0).float().mean(0) > 0.95).nonzero().max().item()       # shorter recordings are filled up with silence, that is no room
+fade = sound.loudness(own)[..., :heard // 64 - 1]
+level = lambda q: 10 * torch.log10(torch.quantile(fade, q, dim=0) + 1e-12)
+at = [m for m in (0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 12, 15, 20, 25) if (S + 2 * m / SPEED * SR) / 64 < fade.shape[-1]]
+col = [int((S + 2 * m / SPEED * SR) / 64) for m in at]
+top = level(0.5)[:, S // 64:S // 64 + 4].amax(1)
+print(f"  the recordings last {heard / SR * 1000:.0f} ms, long enough for echoes from {(heard - S) / SR * SPEED / 2:.0f} m")
+print("  loudness of the echoes next to the direct sound, in dB (middle recording, and a tenth of the recordings is quieter / louder)")
+print("  distance          " + "".join(f"{m:>12g} m" for m in at))
+for n, (lo, hi) in enumerate(sound.BANDS):
+    print(f"  {lo / 1000:4.1f} to {hi / 1000:4.1f} kHz  " + "".join(f"  {level(0.5)[n, k] - top[n]:4.0f} ({level(0.1)[n, k] - top[n]:.0f}/{level(0.9)[n, k] - top[n]:.0f})".rjust(14) for k in col))
+spec = torch.fft.rfft(pulse, 1024).abs().pow(2)
+print("  direct sound, dB per kHz from 0 to 22: left " + " ".join(f"{10 * np.log10(spec[0, int(k * 23.2):int((k + 1) * 23.2)].mean().item() + 1e-9):.0f}" for k in range(22))
+      + " | right " + " ".join(f"{10 * np.log10(spec[1, int(k * 23.2):int((k + 1) * 23.2)].mean().item() + 1e-9):.0f}" for k in range(22)))
+np.savez(os.path.join(a.out, "rig.npz"), pulse=pulse.numpy(), fade=np.stack([level(q).numpy() for q in (0.1, 0.5, 0.9)]), size=size.numpy(),
+         middle=np.percentile([d[d > 0].median() for d in depth[tr] if (d > 0).any()], range(101)))
+print("  middle distance of a picture, 5/25/50/75/95%: " + "/".join(f"{v:.1f}" for v in np.load(os.path.join(a.out, "rig.npz"))["middle"][[5, 25, 50, 75, 95]]) + " m")
+
 ears, turn = lambda x: x.flip(1), lambda x: x.flip(2)  # mirrored room: the ears change places, every delay changes its sign
 known = pool((depth > 0).float()[:, None], 32)
 coarse = pool((torch.log(depth.clamp(min=0.2)) * (depth > 0))[:, None], 32) / known.clamp(min=1e-6)
@@ -201,7 +225,6 @@ def ridge(D, goal=goal):
     return (score(top[1], va)[0], *score(top[2], te))
 
 
-S = sound.START
 forms = {
     "authors' spectrogram": lambda: [(picture(wave, log=False), ears)],
     "log": lambda: [(picture(wave), ears)],
@@ -219,7 +242,7 @@ forms = {
     "log, lined up, 30 m + 8 m": lambda: [(picture(line), ears), (picture(line, 8.0, S), ears)],
     "log, lined up, 30 m + 8 m + delay": lambda: [(picture(line), ears), (picture(line, 8.0, S), ears), (side(line), turn)],
 }
-print(f"\nD. FORMS: kernel ridge regression, {len(tr)} training recordings and their mirrored versions ({time.time() - t0:.0f} s so far)")
+print(f"\nE. FORMS: kernel ridge regression, {len(tr)} training recordings and their mirrored versions ({time.time() - t0:.0f} s so far)")
 print(f"  {'form':36s} val d1 | test d1  RMSE")
 print("  {:36s} {:.3f}  | {:.3f}    {:.3f}".format("none (average training room)", score(torch.zeros(len(va), 1024), va)[0], *score(torch.zeros(len(te), 1024), te)))
 result = {}
@@ -228,7 +251,7 @@ for name, make in forms.items():
     print("  {:36s} {:.3f}  | {:.3f}    {:.3f}".format(name, *result[name]), flush=True)
 top = max(result, key=lambda n: result[n][0])
 
-print(f"\nE. MORE DATA? The best form ({top.strip()}) with a part of the training recordings (whole stretches of 20 s)")
+print(f"\nF. MORE DATA? The best form ({top.strip()}) with a part of the training recordings (whole stretches of 20 s)")
 D = distances(forms[top]())
 piece = np.unique([f"{r} {t:.0f}" for r, t in zip(room[tr], when[tr] // 20)], return_inverse=True)[1]
 for share in (0.25, 0.5, 1.0):
@@ -239,9 +262,10 @@ for share in (0.25, 0.5, 1.0):
         runs.append(ridge([D[0][:, keep], D[1][keep][:, keep]], goal[keep]))
     print(f"  {share:4.0%}: val d1 {np.mean([q[0] for q in runs]):.3f}, test d1 {np.mean([q[1] for q in runs]):.3f}", flush=True)
 
-print("\nF. PLACE: how well do the ears agree at the moment and delay where the true depth map puts the echoes? (0 = not at all)")
+print("\nG. PLACE: how well do the ears agree at the moment and delay where the true depth map puts the echoes? (0 = not at all)")
 u, v = torch.meshgrid((torch.arange(32) + 0.5) / 16 - 1, (torch.arange(18) + 0.5) / 9 - 1, indexing="xy")
-ray = torch.stack([u * 0.949, v * 0.554, torch.ones_like(u)], -1).reshape(-1, 3)  # RealSense D455 depth camera: 87 x 58 degrees
+wide, high = (np.tan(np.radians(float(q) / 2)) for q in a.view.split(","))
+ray = torch.stack([u * wide, v * high, torch.ones_like(u)], -1).reshape(-1, 3)
 use = np.r_[tr[::3], va[::2], te[::2]]  # neighbours in time show the same view
 fit_on = torch.arange(len(use)) < len(tr[::3])
 z = depth[use][:, ((torch.arange(18) + 0.5) / 18 * 256).long()][:, :, ((torch.arange(32) + 0.5) / 32 * 256).long()].reshape(len(use), -1)
@@ -270,26 +294,6 @@ for name, w, win in (("chirps, window 192", line, 192), ("clicks, window 64", cl
     print(f"  {name:20s} best: ears {100 * abs(b):.0f} cm apart{' (first channel = right ear)' if b < 0 else ''}, {d} samples late. On val and test: right room "
           f"{ours.mean():.4f} +- {err(ours):.4f}, sound of another recording {wrong.mean():.4f} +- {err(wrong):.4f}, ears swapped {swapped.mean():.4f} +- {err(swapped):.4f}")
     print("    by ear distance (cm): " + " ".join(f"{100 * k:.0f}:{max(scan[k, m] for m in late):.4f}" for k in np.arange(-0.30, 0.31, 0.06).round(2)), flush=True)
-
-print("\nG. RIG: numbers for a simulator")
-own = sound.line_up(wave, sound.starts(quiet, form)) if "match" in best else line  # each ear by itself, so that the average is sharp
-size = own[..., S:S + 200].norm(dim=-1).clamp(min=1e-9)
-pulse = (own[tr][..., S - 32:S + 352] / size[tr][..., None]).median(0).values  # typical direct sound per ear, 32 samples before its start to 8 ms after
-fade = sound.loudness(own)
-level = lambda q: 10 * torch.log10(torch.quantile(fade, q, dim=0) + 1e-12)
-at = [0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 15, 20, 25]
-col = [int((S + 2 * m / SPEED * SR) / 64) for m in at]
-top = level(0.5)[:, S // 64:S // 64 + 4].amax(1)
-print("  loudness of the echoes next to the direct sound, in dB (middle recording, and a tenth of the recordings is quieter / louder)")
-print("  distance          " + "".join(f"{m:>12g} m" for m in at))
-for n, (lo, hi) in enumerate(sound.BANDS):
-    print(f"  {lo / 1000:4.1f} to {hi / 1000:4.1f} kHz  " + "".join(f"  {level(0.5)[n, k] - top[n]:4.0f} ({level(0.1)[n, k] - top[n]:.0f}/{level(0.9)[n, k] - top[n]:.0f})".rjust(14) for k in col))
-spec = torch.fft.rfft(pulse, 1024).abs().pow(2)
-print("  direct sound, dB per kHz from 0 to 22: left " + " ".join(f"{10 * np.log10(spec[0, int(k * 23.2):int((k + 1) * 23.2)].mean().item() + 1e-9):.0f}" for k in range(22))
-      + " | right " + " ".join(f"{10 * np.log10(spec[1, int(k * 23.2):int((k + 1) * 23.2)].mean().item() + 1e-9):.0f}" for k in range(22)))
-np.savez(os.path.join(a.out, "rig.npz"), pulse=pulse.numpy(), fade=np.stack([level(q).numpy() for q in (0.1, 0.5, 0.9)]), size=size.numpy(),
-         middle=np.percentile([d[d > 0].median() for d in depth[tr] if (d > 0).any()], range(101)))
-print("  middle distance of a picture, 5/25/50/75/95%: " + "/".join(f"{v:.1f}" for v in np.load(os.path.join(a.out, "rig.npz"))["middle"][[5, 25, 50, 75, 95]]) + " m")
 
 show = [int(np.flatnonzero(room[te] == r)[0]) for r in sorted(set(room))][:4]
 fig, ax = plt.subplots(len(show), 5, figsize=(21, 3.4 * len(show)), layout="constrained", squeeze=False)

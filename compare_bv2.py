@@ -37,7 +37,7 @@ import pandas as pd
 import soundfile as sf
 import torch
 import torchaudio
-from scipy import ndimage
+from scipy import ndimage, stats
 
 p = argparse.ArgumentParser()
 p.add_argument("--authors_code", required=True)
@@ -244,7 +244,7 @@ if a.factors:
             if images is not None:
                 per = np.stack([np.bincount(block, x) for x in images])
                 sd2 = sd2 + np.var((per[:, pick].sum(2) / n_pick).T @ fit.T, axis=0)
-            return (fit @ y)[1:], 2 * np.sqrt(sd2)[1:]
+            return (fit @ y)[1:], stats.t.ppf(0.975, spare) * np.sqrt(sd2)[1:]  # few spare setups: the scatter itself is uncertain, so wider
         per_image = {c: np.stack([single[g][:, :, c].mean(0) for g in design]) for c in (D1, RMSE)}
         cols = [effect(np.array([val_d1[g] for g in design])), *[effect(per_image[c].mean(1), per_image[c]) for c in (D1, RMSE)],
                 effect(np.array([mirror_d1[g] for g in design]))]

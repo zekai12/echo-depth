@@ -2,6 +2,7 @@
 
 One model:   photo | true depth | from echoes | error                             gallery.png, gallery_3d.png, .gif, .html
 Two models:  photo | true depth | before | after | how sure | change in error     compare.png, compare_3d.png, .gif, .html
+             (the second one can also be the same model with flat walls, from flat_walls.py)
 
 Uses predictions saved by train_bv2.py --save_preds. Several runs are combined: depth maps are averaged, and if all runs have
 saved odds (--bins), the odds are multiplied and the likeliest distance is taken, which also tells how sure the model is.
@@ -118,7 +119,7 @@ if a.new_runs:
         print(f"  {L:28s} {k.sum():4d}   {d0:.3f} -> {d1:.3f}  {100 * (d1 / d0 - 1):+5.1f}%     {r0:.3f} -> {r1:.3f} m  {100 * (r1 / r0 - 1):+5.1f}%")
     print(f"  the new model has the better d1 in {100 * (new[:, 2] > old[:, 2]).mean():.0f}% of the images, "
           f"the better RMSE in {100 * (new[:, 1] < old[:, 1]).mean():.0f}%")
-name, best, sure, best_e = models[-1]
+name, best, sure, best_e = next((m for m in reversed(models) if m[2] is not None), models[-1])  # flat_walls.py saves maps without odds
 if sure is not None:
     known = gt > 0
     right = known & (np.maximum(best / np.maximum(gt, 1e-6), gt / np.maximum(best, 1e-6)) < 1.25)

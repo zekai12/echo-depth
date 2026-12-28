@@ -1,0 +1,39 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+B=$(dirname $B)
+if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
+cd /tmp
+for U in AmandineBtto/Batvision-Dataset zekai12/echo-depth; do timeout 300 git clone -q https://github.com/$U.git; done
+AC=/tmp/Batvision-Dataset/UNetSoundOnly; W=/kaggle/working/practice; P=/tmp/rooms; L=/tmp/listen; mkdir -p $W $P $L; export OMP_NUM_THREADS=$(nproc) PYTHONUNBUFFERED=1
+echo "1. LISTEN: what do the real recordings from Berkeley sound like?"
+timeout 1800 python echo-depth/berkeley_rooms.py --bv1 $B --n 1900 --n_val 600 --n_test 600 --workers 8 --out $L
+timeout 5400 python echo-depth/listen_bv2.py --authors_code $AC --data $L --view 85,54 --out $W 2>&1 | grep --line-buffered -v Warning || true
+test -f $W/rig.npz || { echo "LISTENING FAILED"; exit 1; }
+say "2. SIMULATE: 16,000 recordings in made up rooms, with the direct sound, the noise and the loudness of the real ones"
+OMP_NUM_THREADS=1 timeout 10800 python echo-depth/simulate_rooms.py --rig $W/rig.npz --view 85,54 --ears 0.21,0.26 --n 16000 --workers $(nproc) --out $P
+for S in $P/Sim*; do  # simulated rooms to learn from and to choose by (100 per part), none for the test
+  (cat $S/train.csv; tail -n +2 $S/test.csv; tail -n +102 $S/val.csv) > $S/all.csv; head -101 $S/val.csv > $S/few.csv; head -1 $S/val.csv > $S/test.csv; mv $S/all.csv $S/train.csv; mv $S/few.csv $S/val.csv
+done
+timeout 1800 python echo-depth/berkeley_rooms.py --bv1 $B --n 2000 --n_val 1 --n_test 1000 --keep_far --workers 8 --out $P
+python - $P << 'END'
+import sys, numpy as np, pandas as pd
+P = sys.argv[1]; F = P + "/Berkeley/"
+maps = lambda t: np.stack([np.load(f"{P}/{a}{b}") for a, b in zip(t["depth path"], t["depth file name"])]).astype(np.float32) / 1000
+real, test = maps(pd.read_csv(F + "train.csv")), maps(pd.read_csv(F + "test.csv"))
+mid = np.stack([np.nanmedian(np.where(real[:, r] > 0, real[:, r], np.nan), 0) for r in range(256)])
+ok = test > 0; r = np.maximum(mid / np.maximum(test, 1e-6), test / mid); n = ok.sum((1, 2))
+print(f"for comparison: the average real training room scores d1 {(((r < 1.25) & ok).sum((1, 2)) / n).mean():.3f} on the {len(test)} real test recordings (another floor)")
+for part in ("train", "val"):  # from here on no real recording is used for training or for choosing
+    pd.read_csv(F + part + ".csv").iloc[:0].to_csv(F + part + ".csv", index=False)
+END
+say "3. PRACTISE: the sonar layer learns in simulated rooms only, $(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free"
+timeout 34000 python echo-depth/train_bv2.py --authors_code $AC --data $P --share /tmp/share --fresh --max_depth 12 --bins 64 --workers 2 --epoch_size 4000 --epochs 999 --cosine_time --max_minutes $MINUTES --tta \
+  --mirror_aug --freq_mask 48 --line_up --views 13,6 --delay 6 --view 85,54 --arch beam --beam --walls 8 --gain 1 --faster --lr 0.001 --batch_size 32 --seed 0 --out $W/geowg 2>&1 | grep --line-buffered -v "Warning\|warn"
+rm -f $W/geowg/last.pt; tar cf $W/rooms.tar -C $P $(cd $P; ls -d Sim*)
+du -sh $W; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write("export MINUTES=480\n" + run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"
