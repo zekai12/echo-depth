@@ -7,13 +7,16 @@ reads them like the Paris recordings: train there, then --init with the result.
           cross_bv1_bv2.py); nothing else is changed
   depth   millimetres. Pixels at 12 m, where the Berkeley maps end, become 0 = unknown, so training and scoring leave them out.
           With --keep_far they stay 12 m, as in the published scores (use it with train_bv2.py --max_depth 12)
-  time    seconds that only say which recordings follow each other: every walk of the robot starts a million seconds later
+  photos  if prepare_bv1.py --photos has kept them, in the folder camera, for a teacher that sees (train_bv2.py --input photo)
+  time    seconds that only say which recordings follow each other: every walk of the robot starts a million seconds later, and every
+          recording of a walk is one second after the one before it (also if some in between are left out)
 
 Data: Brunetto et al., BatVision dataset (CC BY-SA 4.0), https://github.com/AmandineBtto/Batvision-Dataset, made smaller by prepare_bv1.py
 """
 import argparse
 import multiprocessing
 import os
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -25,11 +28,18 @@ p.add_argument("--out", required=True)
 p.add_argument("--n", type=int, default=10000, help="training recordings, spread evenly over the Berkeley table (0 = all)")
 p.add_argument("--n_val", type=int, default=-1, help="the same for validation (default: a tenth of --n)")
 p.add_argument("--n_test", type=int, default=-1, help="the same for the test (default: a tenth of --n)")
+p.add_argument("--in_a_row", type=int, default=1, help="choose the validation recordings in stretches of so many that follow each other, so that a network can hear earlier echoes, too (train_bv2.py --context)")
+p.add_argument("--before", type=int, default=0, help="also write so many recordings before each chosen validation and test recording, for a network that remembers. They are in before.csv, only to be heard, not to be scored")
+p.add_argument("--all_floors", action="store_true", help="to practise for another building: the test floor joins the training recordings (more rooms). Validation and test are then different walks of the validation part")
 p.add_argument("--keep_far", action="store_true", help="pixels at 12 m or more count as 12 m instead of unknown")
 p.add_argument("--shift", type=int, default=634)
 p.add_argument("--workers", type=int, default=4)
 a = p.parse_args()
 WHERE = os.path.join(a.out, "Berkeley")
+
+
+def photo(depth):
+    return os.path.join(a.bv1, depth.replace("_meas.npy", "_photo.jpg"))
 
 
 def one(job):
@@ -39,23 +49,49 @@ def one(job):
     d[(d < 0) | ((d >= 11990) & (not a.keep_far))] = 0
     sf.write(os.path.join(WHERE, "audio", f"{i}.wav"), w, 44100, subtype="FLOAT")
     np.save(os.path.join(WHERE, "depth", f"{i}.npy"), d.round().astype(np.uint16))
+    if PHOTOS:
+        shutil.copyfile(photo(depth), os.path.join(WHERE, "camera", f"{i}.jpg"))
     return float((d > 0).mean()), float((d >= 11990).mean())
 
 
 if __name__ == "__main__":
-    for s in ("audio", "depth"):
+    jobs, parts = [], {q: pd.read_csv(os.path.join(a.bv1, q + ".csv")) for q in ("train", "val", "test")}
+    PHOTOS = all(d.endswith("_meas.npy") and os.path.exists(photo(d)) for d in pd.concat(parts.values())["depth path"])
+    for s in ("audio", "depth") + ("camera",) * PHOTOS:
         os.makedirs(os.path.join(WHERE, s), exist_ok=True)
-    jobs = []
+    if a.all_floors:
+        second = pd.factorize(parts["val"]["depth path"].str.rsplit("/", n=1).str[0])[0] % 2 == 1  # every other walk
+        parts = {"train": pd.concat([parts["train"], parts["test"]], ignore_index=True), "val": parts["val"][~second], "test": parts["val"][second]}
+    only_heard = []
     for name, n in (("train", a.n), ("val", a.n // 10 if a.n_val < 0 else a.n_val), ("test", a.n // 10 if a.n_test < 0 else a.n_test)):
-        t = pd.read_csv(os.path.join(a.bv1, name + ".csv"))
-        t = t.iloc[np.unique(np.linspace(0, len(t) - 1, min(n or len(t), len(t))).round().astype(int))]  # evenly spread over the table
+        t = parts[name]
         walk = t["depth path"].str.rsplit("/", n=1).str[0]
         time = 1e6 * pd.factorize(walk)[0] + walk.groupby(walk).cumcount().values
+        row = a.in_a_row if name == "val" else 1
+        n = min(n or len(t), len(t)) // row
+        pick = np.linspace(0, len(t) - row, n).round().astype(int)[:, None] + np.arange(row)                # evenly spread over the table
+        pick = np.unique(pick)
+        if a.before and name != "train":
+            number = {s: i for i, s in enumerate(time)}                                                      # every walk has its own million, every recording its own second
+            extra = np.setdiff1d([number[time[i] - k] for i in pick for k in range(1, a.before + 1) if time[i] - k in number], pick).astype(int)
+            only_heard.append((name, t.iloc[extra], time[extra]))
+        t, walk, time = t.iloc[pick], walk.iloc[pick], time[pick]
         ids = range(len(jobs), len(jobs) + len(t))
         jobs += list(zip(ids, t["audio path left"], t["audio path right"], t["depth path"]))
-        pd.DataFrame([(i, s, "Berkeley/audio/", f"{i}.wav", "Berkeley/depth/", f"{i}.npy") for i, s in zip(ids, time)],
-                     columns=["index", "time", "audio path", "audio file name", "depth path", "depth file name"]).to_csv(os.path.join(WHERE, name + ".csv"), index=False)
+        table = pd.DataFrame([(i, s, "Berkeley/audio/", f"{i}.wav", "Berkeley/depth/", f"{i}.npy") for i, s in zip(ids, time)],
+                             columns=["index", "time", "audio path", "audio file name", "depth path", "depth file name"])
+        if PHOTOS:
+            table["camera path"], table["camera file name"] = "Berkeley/camera/", [f"{i}.jpg" for i in ids]
+        table.to_csv(os.path.join(WHERE, name + ".csv"), index=False)
         print(f"{name}: {len(t)} recordings from {walk.nunique()} walks: {', '.join(sorted({w.split('/')[0] for w in walk}))}"[:600], flush=True)
+    if only_heard:
+        rows = []
+        for name, t, time in only_heard:
+            for left, right, depth, s in zip(t["audio path left"], t["audio path right"], t["depth path"], time):
+                jobs.append((len(jobs), left, right, depth))
+                rows.append((jobs[-1][0], s, "Berkeley/audio/", f"{jobs[-1][0]}.wav", "Berkeley/depth/", f"{jobs[-1][0]}.npy", name))
+        pd.DataFrame(rows, columns=["index", "time", "audio path", "audio file name", "depth path", "depth file name", "part"]).to_csv(os.path.join(WHERE, "before.csv"), index=False)
+        print(f"{len(rows)} more recordings from just before the chosen ones, only to be heard")
     with multiprocessing.get_context("fork").Pool(a.workers) as pool:
         known, far = np.mean(list(pool.imap_unordered(one, jobs, chunksize=16)), axis=0)
-    print(f"{len(jobs)} Berkeley recordings in {a.out}, distance known for {100 * known:.0f}% of the pixels" + (f", {100 * far:.0f}% are 12 m or farther" if a.keep_far else ""))
+    print(f"{len(jobs)} Berkeley recordings in {a.out}, distance known for {100 * known:.0f}% of the pixels" + (f", {100 * far:.0f}% are 12 m or farther" if a.keep_far else "") + ", with photos" * PHOTOS)

@@ -7,15 +7,15 @@ cd /tmp
 timeout 600 pip install -q segmentation-models-pytorch
 timeout 600 python -c "import segmentation_models_pytorch as smp; smp.encoders.get_encoder('resnet34', in_channels=2, weights='imagenet'); print('pretrained resnet34 ready')" 2>&1 | tail -1
 for U in AmandineBtto/Batvision-Dataset zekai12/echo-depth; do timeout 300 git clone -q https://github.com/$U.git; done
-{ grep -q -- 'add_argument("--average"' echo-depth/train_bv2.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+{ grep -q -- 'add_argument("--tilt"' echo-depth/train_bv2.py && test -f echo-depth/plan_bv2.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
 AC=/tmp/Batvision-Dataset/UNetSoundOnly; T=/tmp/runs; W=/kaggle/working/options; P=/tmp/rooms; mkdir -p $T $W
 timeout 5400 python echo-depth/berkeley_rooms.py --bv1 $B --n 0 --n_val 1200 --n_test 0 --keep_far --workers 48 --out $P
-BOTH=/tmp/both; mkdir -p $BOTH; ln -sfn $P/Berkeley $BOTH/Berkeley; TAR=$(find /kaggle/input -maxdepth 6 -path "*practice/rooms.tar" | head -1)
-if [ -n "$TAR" ]; then  # the real recordings and the simulated ones of echo-depth-practice together, simulated ones only for training
+BOTH=/tmp/both; mkdir -p $BOTH; ln -sfn $P/Berkeley $BOTH/Berkeley; TAR=$(find /kaggle/input -maxdepth 6 \( -path "*ideas3/rooms.tar" -o -path "*practice/rooms.tar" \) | sort | head -1)
+if [ -n "$TAR" ]; then  # the real recordings and the simulated ones of echo-depth-ideas3 (or echo-depth-practice) together, simulated ones only for training
   if [ -d $TAR ]; then cp -r $(dirname $(find $TAR -name Sim0 | head -1))/Sim* $BOTH/; else tar xf $TAR -C $BOTH; fi
   for S in $BOTH/Sim*; do tail -n +2 $S/val.csv >> $S/train.csv; for Q in val test; do head -1 $S/train.csv > $S/$Q.csv; done; done
   echo "$(cat $BOTH/Sim*/train.csv | grep -vc index) simulated recordings are mixed into the training of some runs"
-else echo "NO SIMULATED ROOMS FOUND (echo-depth-practice), the option M does nothing"; fi
+else echo "NO SIMULATED ROOMS FOUND (input echo-depth-ideas3), the option M does nothing"; fi
 PRAC=$(find /kaggle/input -maxdepth 7 -path "*practice/geowg/best.pt" | head -1); if [ -n "$PRAC" ]; then echo "practised model found: $PRAC"; else echo "NO PRACTISED MODEL FOUND (echo-depth-practice), the option P does nothing"; fi
 say "all recordings are ready, training starts, $(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free"
 guard () {  # keeps an eye on the computer's memory: if it gets nearly full, the largest run stops instead of everything
@@ -27,9 +27,9 @@ guard () {  # keeps an eye on the computer's memory: if it gets nearly full, the
 guard & trap "kill $! 2> /dev/null || true" EXIT
 GO="python echo-depth/train_bv2.py --authors_code $AC --fresh --max_depth 12 --bins 64 --workers 4 --epoch_size 8000 --epochs 999 --cosine_time --tta --adapt --average 2 --save_preds --mirror_aug --freq_mask 48"
 BEST="--line_up --views 13,6 --delay 6 --view 85,54 --arch beam --beam --walls 8 --gain 1"; R=0.001  # the best setup of the last run and its learning rate
-run () {  # one network, four options, 8 of the 16 combinations, chosen so that every option is on in half of them and no two go together. The letters behind the x
+run () {  # one network, some of the options switched on: the letters behind the x say which
   # are the same as in the test bench (try_ideas.py), capital letters are only here:
-  # P = starts from the model that practised in simulated rooms, M = simulated rooms mixed in, B = bigger layer, D = a tenth of the numbers dropped. P does not go together with B d n o p q v
+  # P = starts from the model that practised in simulated rooms, M = simulated rooms mixed in, B = bigger layer, D = a tenth of the numbers dropped. P does not go together with B O d n o p q v
   N=$1; K=${N%_s*}; O="$BEST --data $P --share /tmp/share"
   for L in $(echo ${K#x} | grep -o .); do
     case $L in
@@ -55,6 +55,10 @@ run () {  # one network, four options, 8 of the 16 combinations, chosen so that 
       q) O="$O --corners";;            # corners with floor and ceiling echo, too (not together with k)
       y) O="$O --mixup 0.2";;          # blends of two recordings
       z) O="$O --one_ear 0.2";;        # one ear switched off at times
+      O) O="$O --outline 4";;          # first finds the walls all around, then draws the picture
+      S) O="$O --meet 12";;            # a sharp picture of what both ears hear
+      T) O="$O --two_rooms 0.5";;      # half of the time a second recording is laid over the first: a new room with the walls of both
+      F) case $K in *O*) O="$O --few_walls 0.003";; esac;;  # with O: every wall that the layer believes in costs a little
       B) O="$O --beam_size 1.5";;
       D) O="$O --drop 0.1";;
       M) O="$O --data $BOTH --share /tmp/share_both";;
@@ -72,15 +76,19 @@ run () {  # one network, four options, 8 of the 16 combinations, chosen so that 
   done
   rm -f $T/$N/last.pt $T/$N/test_odds.npy $T/$N/val_odds.npy  # the odds averaged with the mirrored room are kept, they are always better
   if [ -f $T/$N/val_odds_mirror.npy ]; then
-    mkdir -p $W/$N; cp $T/$N/best.pt $T/$N/*.json $T/$N/*.csv $W/$N/
+    mkdir -p $W/$N; cp $T/$N/best.pt $T/$N/*.json $T/$N/*.csv $W/$N/; if [ -f $T/$N/test_walls.npy ]; then cp $T/$N/test_walls.npy $W/$N/; fi
     for F in $T/$N/*_odds_mirror.npy; do gzip -1 -c $F > $W/$N/$(basename $F).gz; done
   fi
 }
 export -f run say; export AC T W P BOTH PRAC GO BEST R START MINUTES=135 LAST=33000
-JOBS="x_s10 xtaph_s11 xtp_s12 xah_s13 xta_s14 xph_s15 xth_s16 xap_s17"
+ALWAYS=""; LETTERS="O M a t"  # on in all runs, and the four options of this run
+read -r L1 L2 L3 L4 <<< "$LETTERS"; X=x$ALWAYS
+JOBS="$X$L1${L3}_s10 $X$L1$L2$L3${L4}_s11 ${X}_s12 $X$L1${L2}_s13 $X$L2${L3}_s14 $X$L1${L4}_s15 $X$L3${L4}_s16 $X$L2${L4}_s17"  # every option is on in half of the runs
+JOBS=$(for N in $JOBS; do case $N in *O*) echo $N;; *) echo $N | tr -d F;; esac; done | tr '\n' ' ')  # F does nothing without O
+echo "the eight runs: $JOBS"
 echo $JOBS | tr ' ' '\n' | xargs -P 2 -n 1 --process-slot-var=CUDA_VISIBLE_DEVICES bash -c 'run $0' || true
 say "training finished, never less than $(awk 'NR == 1 || $1 < m {m = $1} END {print m}' $T/memory.txt) GB of the computer's memory was free"
-grep -h "most GPU memory\|^lined up\|^beam layer,\|^the ears sit\|^floor " $W/*.log | sort | uniq -c || true
+grep -h "most GPU memory\|^lined up\|^beam layer,\|^the ears sit\|^the camera\|^floor " $W/*.log | sort | uniq -c || true
 grep -h "dummy:" $W/*.log | tr -s ' ' | sort -u || true
 for N in $JOBS; do grep "^validation d1" $W/$N.log | sed "s/^/$N: /" || true; done
 python - $T << 'E' || true
@@ -92,11 +100,15 @@ for f in glob.glob(sys.argv[1] + "/*/test_results.csv"):
     if len(best) and len(end): d.append(end.iloc[0] - best.iloc[0])
 if len(d) > 1: print(f"AVERAGE OF THE END OF THE TRAINING instead of the best epoch, {len(d)} runs, with mirror: test d1 {np.mean(d):+.3f} on average, from {min(d):+.3f} to {max(d):+.3f}")
 E
+declare -A WHAT=([O]="first finds the walls all around" [S]="a sharper picture of both ears" [t]="hears before and after" [a]="starts from the average room" [p]="32 bands of pitches" [n]="two more 3D looks" [u]="learned edges"
+  [l]="goal closer to d1" [v]="square root of the loudness" [k]="finds the ears" [m]="a stretch of time blanked" [c]="loudness of the pitches varies" [r]="hears the room as a whole" [s]="rooms stretched" [h]="hole edges left out"
+  [P]="practised in simulated rooms" [M]="simulated rooms mixed in" [B]="bigger layer" [D]="a tenth of the numbers dropped" [T]="two rooms laid over each other" [F]="as few walls as possible")
+NAMED=(); for L in $LETTERS; do NAMED+=("$L=${WHAT[$L]:-option $L}"); done
 G=""; MIX=""
 for K in $(echo $JOBS | tr ' ' '\n' | sed 's/_s.*//' | awk '!n[$0]++'); do G="$G --group $K $(echo $JOBS | tr ' ' '\n' | grep "^${K}_s" | sed "s|^|$T/|" | tr '\n' ' ')"; MIX="$MIX+$K"; done
 echo "PUBLISHED FOR THIS TEST SET: U-Net d1 0.508, RMSE 1.336 (Brunetto et al. 2023); V2E-CCL d1 0.569 (Ismail et al. 2026)"
 timeout 5400 python echo-depth/compare_bv2.py --authors_code $AC --data $P --max_depth 12 --back 0 $G --mix all=${MIX#+} --ways "mirror, likeliest" "mirror, average" --save $W/teams \
-  --factors t="hears before and after" a="starts from the average room" p="32 bands of pitches" h="holes: their edges left out" 2>&1 | grep -v "Warning\|thresh =\|log_10 =\|return " || echo "COMPARISON FAILED, the models are saved"
+  --factors "${NAMED[@]}" 2>&1 | grep -v "Warning\|thresh =\|log_10 =\|return " || echo "COMPARISON FAILED, the models are saved"
 rm -rf /tmp/share /tmp/share_both; OLD=""  # makes room on the disk for the odds of the last run
 if [ -n "$A" ]; then for F in $A/*_s[0-9]; do N=last_$(basename $F)
   if [ -f $F/val_odds_mirror.npy.gz ] && [ -f $F/test_odds_mirror.npy.gz ]; then mkdir -p $T/$N; for Q in val test; do gunzip -c $F/${Q}_odds_mirror.npy.gz > $T/$N/${Q}_odds_mirror.npy; done; OLD="$OLD $T/$N"; fi; done; fi
@@ -110,6 +122,8 @@ timeout 1800 python echo-depth/flat_walls.py --authors_code $AC --data $P --runs
 FLAT=(); if [ -f $W/flat/test_preds.npy ]; then FLAT=(--new_runs $W/flat --new_name "with flat walls"); fi
 say "pictures of that team"
 timeout 1800 python echo-depth/gallery_bv2.py --authors_code $AC --data $P --berkeley --sure --runs $T/team "${FLAT[@]}" --out $W/gallery 2>&1 | grep -v Warning || echo "PICTURES FAILED, the models are saved"
+PLAN=$(for N in $JOBS; do if [ -f $T/$N/test_walls.npy ]; then echo "$(awk '/^epoch/ {for (i = 1; i < NF; i++) if ($i == "d1" && $(i + 1) > b) b = $(i + 1)} END {print b}' $W/$N.log) $N"; fi; done | sort -n | tail -1 | cut -d" " -f2)
+if [ -n "$PLAN" ]; then say "a floor plan by ear: the walls that $PLAN believes in"; timeout 900 python echo-depth/plan_bv2.py --authors_code $AC --data $P --run $T/$PLAN --out $W/plan 2>&1 | grep -v Warning || echo "FLOOR PLAN FAILED, the models are saved"; fi
 du -sh $W; say "ALL DONE"; touch /tmp/finished
 '''
 open("/tmp/run.sh", "w").write(run)
