@@ -66,6 +66,7 @@ p.add_argument("--moved", default="", help="letter R: the movement of every reco
 p.add_argument("--every", type=int, default=1, help="letter R: hear only every second (third ...) of the earlier recordings, so that the robot has moved farther in between")
 p.add_argument("--keep", action="store_true", help="setups that are already finished in --out are not trained again")
 p.add_argument("--names", default="", help="train these setups instead of the 16 mixes, e.g. \"x_s0 xO_s0 x_s1 xO_s1\" (letters after the x, random start after _s)")
+p.add_argument("--load", default="", help="train nothing: the networks --names are already in this folder (NAME.pt). They are asked again, and also about 1500 of the recordings that they heard in the training")
 p.add_argument("--one", default="", help="(used by the script itself) train this one setup")
 a = p.parse_args()
 IDEAS = {k: ALL[k] for k in a.ideas}
@@ -324,7 +325,9 @@ def train_one(name):
 
     rng, t0, seen, best, curve = np.random.default_rng(int(seed)), time.time(), 0, (-1, None, 0), []
     steps, averages = 0, [[p.detach().clone() for p in net.parameters()] for _ in AVERAGES]
-    while True:
+    if a.load:
+        best, averages = (0, torch.load(os.path.join(a.load, name + ".pt"), map_location="cpu", weights_only=True), 0), []
+    while not a.load:
         order = rng.permutation(np.concatenate([train] + [rng.choice(v, len(train)) for v in more]))
         for i in np.array_split(order, math.ceil(len(order) / 32)):
             gone = (time.time() - t0) / 60 / a.minutes
@@ -405,6 +408,10 @@ def train_one(name):
         print(f"floor {room_heights[0]:.2f} m below and ceiling {room_heights[1]:.2f} m above the camera in the depth maps, {now[0]:.2f} and {now[1]:.2f} m to the ears after the training")
     out = {"name": name, "val": look(val, truth[:len(val)]), "val_mirror": look(val, truth[:len(val)], True, odds),
            "test": look(test, truth[len(val):]), "test_mirror": look(test, truth[len(val):], True, odds)}
+    if a.load:  # does the network know the rooms of the training better?
+        heard = train[np.unique(np.linspace(0, len(train) - 1, 1500).round().astype(int))]
+        out["heard_mirror"] = look(heard, torch.from_numpy(D[heard, 0].astype(np.float32)), True)
+        curve = [out["heard_mirror"].mean().item()]
     if E > 1:  # the same network with one echo only
         out["val_alone"], out["test_alone"] = look(val, truth[:len(val)], True, alone=True), look(test, truth[len(val):], True, alone=True)
     for n_avg, kept in enumerate(averages):  # not the best moment of the training, but the average of its end: often better in places never seen before
@@ -466,7 +473,7 @@ def main():
                 say(f"FAILED {q}:", open(os.path.join(a.out, q + ".log")).read().strip().split("\n")[-1])
                 continue
             z = done[q] = np.load(os.path.join(a.out, q + ".npz"))
-            say(f"{q:12s} {int(z['seen']):7d} recordings heard, val d1 {z['val'].mean():.3f}, test {z['test'].mean():.3f}, with mirror {z['val_mirror'].mean():.3f} {z['test_mirror'].mean():.3f}"
+            say((f"{q}: {len(z['heard_mirror'])} recordings from the training d1 {z['heard_mirror'].mean():.3f} (with mirror), " if a.load else f"{q:12s} {int(z['seen']):7d} recordings heard, ") + f"val d1 {z['val'].mean():.3f}, test {z['test'].mean():.3f}, with mirror {z['val_mirror'].mean():.3f} {z['test_mirror'].mean():.3f}"
                 + (f" (without the earlier echoes {z['val_alone'].mean():.3f} {z['test_alone'].mean():.3f})" if "val_alone" in z else "") + " | "
                 + " ".join(f"{v:.3f}" for v in z["curve"][:: max(1, len(z["curve"]) // 6)]))
     names = [q for q in names if q in done]

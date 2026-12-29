@@ -1,0 +1,24 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+B=$(dirname $B)
+I=$(find /kaggle/input -maxdepth 6 -path "*/ideas/*_odds.npy" | head -1); test -n "$I" || { echo "MISSING INPUT: echo-depth-ideas" >&2; exit 1; }
+I=$(dirname $I)
+if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
+cd /tmp
+timeout 300 git clone -q https://github.com/zekai12/echo-depth.git
+{ test -f echo-depth/why_bv2.py && grep -q -- 'add_argument("--load"' echo-depth/try_ideas.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+python -c "import soundfile" 2> /dev/null || timeout 600 pip install -q soundfile
+W=/kaggle/working/why; P=/tmp/rooms; mkdir -p $W; export PYTHONUNBUFFERED=1
+echo "Why are the real recordings so much harder than the simulated ones? Nothing is trained here"
+timeout 7200 python -W ignore echo-depth/why_bv2.py --bv1 $B --answers $I --n_val 800 --n_test 1200 --out $W --jobs $(nproc) 2>&1 || echo "why_bv2.py stopped early"
+say "DO THE NETWORKS KNOW THE ROOMS OF THE TRAINING BY HEART? Four of them are asked again, also about recordings that they have heard in the training"
+timeout 7200 python echo-depth/berkeley_rooms.py --bv1 $B --n 0 --n_val 800 --n_test 1200 --keep_far --workers 8 --out $P
+OMP_NUM_THREADS=1 timeout 10000 python echo-depth/try_ideas.py --data $P --out $W/again --load $I --names "$NAMES" --jobs $(nproc) 2>&1 | grep --line-buffered -v "Warning\|warn"
+rm -f $W/again/*_odds.npy $W/again/*.pt
+du -sh $W; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write('export NAMES="xghfs_s9 xwgcs_s12 xwhrs_s10 xwcra_s1"\n' + run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"
