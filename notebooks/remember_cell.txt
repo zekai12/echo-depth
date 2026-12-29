@@ -1,0 +1,25 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+B=$(dirname $B)
+if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
+cd /tmp
+timeout 300 git clone -q https://github.com/zekai12/echo-depth.git
+{ grep -q -- 'add_argument("--moved"' echo-depth/try_ideas.py && grep -q -- 'add_argument("--path"' echo-depth/how_far.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+python -c "import soundfile" 2> /dev/null || timeout 600 pip install -q soundfile
+W=/kaggle/working/remember; P=/tmp/rooms; mkdir -p $W; export PYTHONUNBUFFERED=1
+echo "A robot that remembers its last echoes. Every recording from Berkeley: training on one floor, validation on another part of it, test on a floor that is never heard before"
+timeout 7200 python echo-depth/berkeley_rooms.py --bv1 $B --n 0 --n_val 800 --n_test 1200 --keep_far --before 9 --workers 8 --out $P
+say "all recordings are ready. A real robot knows from its wheels and a gyroscope how it moves. This one was pushed by hand and nobody wrote it down, so its depth maps have to tell it"
+timeout 7200 python echo-depth/how_far.py --data $P --view 85,54 --part train --steps 1,2,3 --pairs 1500 --path $W/path.csv --every $W/every.txt --most 3 --jobs $(nproc) 2>&1 | grep -v Warning
+EVERY=$(cat $W/every.txt 2> /dev/null || echo 2)
+say "$(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free, $(nproc) processor cores"
+echo "Four small sonar layers, all at the same time, $MINUTES minutes each, all with $ALWAYS (w walls are mirrors, g louder with distance, t hears before and after, O first finds the walls all around)"
+echo "x hears one echo, xR also remembers three earlier ones, each $EVERY recordings before the next, and knows how it has moved since then"
+OMP_NUM_THREADS=1 MALLOC_MMAP_MAX_=0 MALLOC_TRIM_THRESHOLD_=17179869184 MALLOC_TOP_PAD_=268435456 timeout 40000 python echo-depth/try_ideas.py --data $P --out $W --always $ALWAYS --ideas R --names "x_s0 xR_s0 x_s1 xR_s1" --moved $W/path.csv --every $EVERY --minutes $MINUTES --check_every 12000 --jobs $(nproc) 2>&1 | grep --line-buffered -v "Warning\|warn"
+du -sh $W; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write("export MINUTES=520 ALWAYS=wgtO\n" + run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"

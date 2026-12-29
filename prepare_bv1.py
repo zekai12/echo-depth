@@ -7,17 +7,24 @@ the big originals and the photos. The result loads with the authors' BatvisionV1
 What is kept, for every row of train/val/test.csv:
   * depth  : same file name, 256 x 256, float16, millimetres. Cleaned exactly as the authors' loader does
              (NaN to 0, negatives to 0), clipped at 12 m (the authors' BV1 setting), then shrunk with the same bilinear resize.
+             With --shrink nearest every small pixel is one pixel of the big map instead of a blend of several. Next to a hole (0 = no
+             reading) a blend is a distance that is not there. Published scores were most likely measured without that (probes_bv2.py).
   * audio  : the left and right .npy files, unchanged.
-Camera photos are never extracted.
+  * photos : only with --photos, for a teacher that sees: the photo that belongs to a depth map, 256 x 144, as a small jpg next to it
+             (name of the depth file, _photo.jpg instead of _meas.npy). The csv files don't name the photos, so the first folder prints what
+             lies next to a depth map. If there is nothing, the run goes on without photos.
 
 Data and code: Brunetto et al., BatVision dataset (CC BY-SA 4.0), https://github.com/AmandineBtto/Batvision-Dataset
 
 Examples (Kaggle CPU notebook, no GPU needed):
   python prepare_bv1.py --check 2          # read the csv files and process only 2 folders, then stop
   python prepare_bv1.py                    # everything; safe to re-run, finished folders are skipped
+  python prepare_bv1.py --shrink nearest --photos --out /kaggle/working/BatvisionV1_sharp
 """
 import argparse
+import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +46,8 @@ p.add_argument("--tmp", default="/tmp/bv1_dl")
 p.add_argument("--check", type=int, default=0, help="process only this many folders, print details, stop")
 p.add_argument("--size", type=int, default=256)
 p.add_argument("--max_mm", type=float, default=12000.0, help="clip before shrinking; 12 m is the authors BV1 setting")
+p.add_argument("--shrink", default="blend", choices=["blend", "nearest"], help="how the big maps are made smaller")
+p.add_argument("--photos", action="store_true", help="also keep the camera photos, 256 x 144 pixels, jpg")
 a = p.parse_args()
 
 SPLITS = ["train.csv", "val.csv", "test.csv"]
@@ -66,8 +75,28 @@ def shrink(src, dst):
     d[d < 0] = 0
     d[d > a.max_mm] = a.max_mm
     t = torch.from_numpy(d)[None, None]
-    small = F.interpolate(t, size=(a.size, a.size), mode="bilinear", align_corners=False, antialias=True)[0, 0]
+    if a.shrink == "nearest":
+        small = F.interpolate(t, size=(a.size, a.size), mode="nearest")[0, 0]
+    else:
+        small = F.interpolate(t, size=(a.size, a.size), mode="bilinear", align_corners=False, antialias=True)[0, 0]
     np.save(dst, small.numpy().astype(np.float16))
+
+
+def photos_of(names):
+    """For every depth file of a folder the photo with the same number: for 12_meas.npy that is 12.png or 12_left.png, not 120.png. The left camera if there are two."""
+    number = lambda n: (re.findall(r"\d+", n) or [""])[-1]
+    pictures = {}
+    for n in sorted(names):
+        if n.lower().endswith((".png", ".jpg", ".jpeg")):
+            k = number(os.path.splitext(n)[0])
+            if k not in pictures or ("left" in n.lower() and "left" not in pictures[k].lower()):
+                pictures[k] = n
+    return {d: pictures[number(d[:-len("_meas.npy")])] for d in names if d.endswith("_meas.npy") and number(d[:-len("_meas.npy")]) in pictures}
+
+
+def keep_photo(data, dst):
+    from PIL import Image
+    Image.open(io.BytesIO(data)).convert("RGB").resize((256, 144), Image.BILINEAR, reducing_gap=3).save(dst, quality=88)
 
 
 # 1. the three csv files: they list every sample and where its files are
@@ -95,7 +124,7 @@ if a.check:
     folders = folders[:a.check]
 
 # 3. one folder at a time: download zip, keep only needed files (depth shrunk), delete the rest
-t_all, missing = time.time(), 0
+t_all, missing, told, all_photos = time.time(), 0, "", 0
 for i, folder in enumerate(folders, 1):
     done_flag = os.path.join(a.out, folder, ".done")
     if os.path.exists(done_flag):
@@ -107,7 +136,19 @@ for i, folder in enumerate(folders, 1):
     mb = os.path.getsize(z) / 1e6
     os.makedirs(os.path.join(a.out, folder), exist_ok=True)
     wanted, found = need[folder], set()
+    photos = 0
     with zipfile.ZipFile(z) as zf:
+        if a.photos:
+            inside = {os.path.basename(v.filename): v for v in zf.infolist() if not v.is_dir()}
+            pairs = photos_of(list(inside))
+            depths = [n for n in wanted if n.endswith("_meas.npy")]
+            if depths and not told:
+                told = sorted(depths)[0]
+                print(f"next to {told} in {folder}: {[n for n in sorted(inside) if n[:3] == told[:3]][:6]} of {len(inside)} files, photo: {pairs.get(told, 'none')}", flush=True)
+            for d in depths:
+                if d in pairs:
+                    keep_photo(zf.read(inside[pairs[d]]), os.path.join(a.out, folder, d.replace("_meas.npy", "_photo.jpg")))
+                    photos += 1
         for info in zf.infolist():
             base = os.path.basename(info.filename)
             if base not in wanted or base in found:
@@ -124,10 +165,11 @@ for i, folder in enumerate(folders, 1):
     shutil.rmtree(a.tmp, ignore_errors=True); os.makedirs(a.tmp, exist_ok=True)
     lost = len(wanted - found)
     missing += lost
+    all_photos += photos
     open(done_flag, "w").close()
     out_mb = sum(os.path.getsize(os.path.join(a.out, folder, f)) for f in found) / 1e6
     print(f"[{i}/{len(folders)}] {folder}: zip {mb:.0f} MB -> kept {len(found)} files, {out_mb:.1f} MB, "
-          f"missing {lost}, {time.time() - t0:.0f}s, total {(time.time() - t_all) / 60:.1f} min", flush=True)
+          f"missing {lost}, " + (f"{photos} photos, " if a.photos else "") + f"{time.time() - t0:.0f}s, total {(time.time() - t_all) / 60:.1f} min", flush=True)
 
 total = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(a.out) for f in fs) / 1e9
-print(f"finished {len(folders)} folders, missing files {missing}, output {total:.2f} GB", flush=True)
+print(f"finished {len(folders)} folders, missing files {missing}, " + (f"{all_photos} photos, " if a.photos else "") + f"output {total:.2f} GB", flush=True)

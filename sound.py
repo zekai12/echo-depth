@@ -3,6 +3,7 @@ all of the pixels, get a quarter of the columns. Here the same recordings can be
   * lined up: every recording is shifted so that the direct sound (speaker straight to the ears) starts at the same moment
   * looked at from closer: a second spectrogram of the first metres only, with finer time steps
   * compared between the ears: for every moment, which delay between left and right fits best (GCC-PHAT). The delay says left or right
+  * turned into clicks: a chirp lasts 3 ms, so the echoes of two walls overlap. Undoing the sweep makes every echo a short click
   * evened out: sound spreads, so echoes from far away are weak. As in sonar and ultrasound machines, the volume goes up with time (gain)"""
 import os
 
@@ -83,6 +84,46 @@ def loudness(wave, start=START):
     return torch.stack([x[:, :, (f >= lo) & (f < hi)].mean((1, 2)) for lo, hi in BANDS], 1)
 
 
+def direct_sounds(wave, start=START):
+    """The average direct sound of each ear, shape (2, LONG), from lined up recordings. The two microphones never sound quite the same."""
+    cut = wave[..., start - BEFORE:start - BEFORE + LONG]
+    form = (cut / (cut.norm(dim=-1, keepdim=True) + 1e-9)).mean(0)
+    return form / form.norm(dim=-1, keepdim=True)
+
+
+def left_over(wave, forms, start=START):
+    """How much of the direct sound is still there after the average direct sound is taken away (0 = nothing, 1 = everything). For lay_over it should be small."""
+    cut = wave[..., start - BEFORE:start - BEFORE + LONG]
+    forms = forms.to(wave)
+    rest = cut - (cut * forms).sum(-1, keepdim=True) * forms
+    return float((rest.norm(dim=-1) / (cut.norm(dim=-1) + 1e-9)).median())
+
+
+def lay_over(wave, other, forms, start=START):
+    """A new room out of two. Sound adds up: one recording laid over another sounds like a room with the walls and the furniture of both.
+    The direct sound (from the loudspeaker straight to the ears) must stay single, so it is taken out of the second recording first, and both
+    are brought to the same loudness. wave, other: (..., 2, samples), lined up. forms: direct_sounds. The camera would see whatever is nearer."""
+    a, b = start - BEFORE, start - BEFORE + LONG
+    forms = forms.to(wave)
+    one, two = ((w[..., a:b] * forms).sum(-1, keepdim=True) for w in (wave, other))
+    rest = other.clone()
+    rest[..., a:b] -= two * forms
+    return wave + rest * (one / two.clamp(min=1e-6)).clamp(0, 4).mean(-2, keepdim=True)
+
+
+def clicks(wave, form, reg=0.03, low=300):
+    """Undo the sweep of the chirp (pulse compression, as in radar and sonar): every echo becomes a short click. In the 3 ms of a chirp sound goes
+    there and back over half a metre, so the echoes of things that are less than half a metre apart overlap. Clicks don't.
+    form: the average direct sound, one for both ears (direct_sound) or one for each (direct_sounds). What is always there (loudspeaker, microphones, echoes from
+    the robot itself) goes away with it. The click of the direct sound is where the direct sound started. Rumble below 300 Hz is taken out."""
+    n = 2 * wave.shape[-1]
+    T = torch.fft.rfft(form.to(wave), n)
+    P = T.abs() ** 2
+    f = torch.fft.rfftfreq(n, 1 / SR, device=wave.device)
+    undo = T.conj() / (P + reg * P.amax(-1, keepdim=True)) * ((f - low) / low).clamp(0, 1)
+    return torch.roll(torch.fft.irfft(torch.fft.rfft(wave, n) * undo, n), BEFORE, -1)[..., :wave.shape[-1]]
+
+
 def cut(wave, metres, start=0):
     return wave[..., :start + int((2 * metres / SPEED) * SR)]
 
@@ -112,3 +153,21 @@ def delays(wave, metres=8.0, start=0, win=192, fine=4, flat=1.0):
     c = x[:, 0] * x[:, 1].conj()
     c = torch.fft.irfft(c / (c.abs() ** flat + 1e-9), 512 * fine, dim=1) * fine
     return torch.cat([c[:, -REACH * fine:], c[:, :REACH * fine + 1]], 1)[:, None]
+
+
+def meet(wave, metres, start=0, rows=256, columns=512, smooth=9, most=31):
+    """Where do both ears hear the same click? wave: see clicks(). For every delay between the ears (rows, left first at the top) one ear is shifted by this
+    delay first, and then both are compared over a few samples only (smooth). So two echoes that arrive half a millisecond apart are kept apart.
+    delays() can't do that: it cuts both ears into windows first, and a window has to be longer than the longest delay.
+    High = loud, and the same in both ears. Every column holds the best moment inside it. Echoes get weaker with distance, half of that is made up for."""
+    end = start + int(2 * metres / SPEED * SR)
+    left, right = F.pad(wave[..., :end], (most, most + max(0, end - wave.shape[-1]))).unbind(1)
+    mean = lambda v: F.avg_pool1d(v[:, None], smooth, 1, smooth // 2)[:, 0]
+    t = torch.arange(end, device=wave.device)
+    r = (t - start) / SR * SPEED / 2
+    louder, t, out = r.clamp(min=0) ** 0.5 * (r > 0.15), t + most, []                    # without the direct sound
+    for k in range(-most, most + 1):
+        l, q = left[:, t + k // 2], right[:, t + k // 2 - k]
+        v = mean(l * q).clamp(min=0) / (mean(l * l) + mean(q * q) + 1e-12).sqrt() * louder
+        out.append(F.adaptive_max_pool1d(v[:, None], columns)[:, 0])
+    return F.interpolate(torch.stack(out, 1)[:, None], size=(rows, columns), mode="bilinear", align_corners=False)

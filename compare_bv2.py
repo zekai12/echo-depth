@@ -237,7 +237,9 @@ for name, runs in groups.items():
 
 if a.factors:
     option = dict(f.split("=") for f in a.factors)
-    design = [g for g in groups if g[0] == "x" and set(g[1:]) <= set(option)]
+    names = [g for g in groups if g[0] == "x"]
+    always = set.intersection(*(set(g[1:]) for g in names)) - set(option) if names else set()  # letters that every setup has
+    design = [g for g in names if set(g[1:]) - set(option) == always]
     X = np.array([[1.0] + [0.5 if k in g[1:] else -0.5 for k in option] for g in design])
     fit = np.linalg.pinv(X)  # effects = fit @ scores of the setups
     spare = len(design) - np.linalg.matrix_rank(X)

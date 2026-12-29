@@ -4,20 +4,34 @@ B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head 
 B=$(dirname $B)
 if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
 cd /tmp
-timeout 300 git clone -q https://github.com/zekai12/echo-depth.git
-{ grep -q -- "every moment hears all others" echo-depth/try_ideas.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+for U in AmandineBtto/Batvision-Dataset zekai12/echo-depth; do timeout 300 git clone -q https://github.com/$U.git; done
+{ grep -q -- 'add_argument("--twin"' echo-depth/simulate_rooms.py && test -f echo-depth/how_far.py && test -f echo-depth/twin_bv2.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
 python -c "import soundfile" 2> /dev/null || timeout 600 pip install -q soundfile
-W=/kaggle/working/ideas3; P=/tmp/rooms; mkdir -p $W; export PYTHONUNBUFFERED=1
+W=/kaggle/working/ideas3; P=/tmp/rooms; L=/tmp/listen; mkdir -p $W $L; export PYTHONUNBUFFERED=1
 echo "Every recording from Berkeley: training on one floor, validation on another part of it, test on a floor that is never heard before"
 timeout 7200 python echo-depth/berkeley_rooms.py --bv1 $B --n 0 --n_val 800 --n_test 1200 --keep_far --workers 8 --out $P
-say "all recordings are ready, $(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free, $(nproc) processor cores"
-echo "The third set of ideas. 16 small sonar layers, four at a time, $MINUTES minutes each, all with $ALWAYS (w walls are mirrors, g louder with distance, t hears before and after)."
-echo "Letters in the names: d neighbour directions sound alike, e every moment hears all others, i the distances of a tile compare notes, j weights pulled towards zero,"
-echo "o sound against the average sound, q the corners with floor and ceiling echo too, y blends of two recordings, z one ear switched off at times"
-OMP_NUM_THREADS=1 timeout 41000 python echo-depth/try_ideas.py --data $P --out $W --always $ALWAYS --ideas deijoqyz --minutes $MINUTES --jobs $(nproc) 2>&1 | grep --line-buffered -v "Warning\|warn"
+say "all recordings are ready. How far does the robot move between two of them? Nobody wrote it down, but the depth maps of the training recordings tell it"
+timeout 1200 python echo-depth/how_far.py --data $P --view 85,54 --part train --steps 1,2,3 --pairs 3000 --save $W/how_far.csv --moves $W/moves.txt --every $W/every.txt 2>&1 | grep -v Warning || echo "NOT MEASURED, going on"
+say "now 16,000 simulated recordings for the letter M, each from another room. First the real recordings tell what loudspeaker and ears of the robot do to an echo from every direction, then the simulated rooms are heard by a copy of them, and seen by a camera like the real one"
+make () { OMP_NUM_THREADS=1 timeout 6000 python echo-depth/simulate_rooms.py --rig $W/rig.npz --view 85,54 --ears 0.21,0.26 --n 16000 --poses 1 --workers $(nproc) "$@" --out $P; }
+rooms () {
+  timeout 1800 python echo-depth/berkeley_rooms.py --bv1 $B --n 1900 --n_val 600 --n_test 600 --workers 8 --out $L &&
+  { timeout 2400 python echo-depth/listen_bv2.py --authors_code /tmp/Batvision-Dataset/UNetSoundOnly --data $L --view 85,54 --rig_only --out $W > $W/listen.log 2>&1; test -f $W/rig.npz; } &&
+  { timeout 1200 python echo-depth/twin_bv2.py --data $P --rig $W/rig.npz --view 85,54 --ears 0.235 --n 8000 --out $W 2>&1 | grep -v Warning || true; } &&
+  { { test -f $W/twin.npz && make --twin $W/twin.npz; } || { echo "without the copy of the recorder"; rm -rf $P/Sim*; make --materials --fit; }; } &&
+  for S in $P/Sim*; do (cat $S/train.csv; tail -n +2 $S/val.csv; tail -n +2 $S/test.csv) > $S/all.csv; mv $S/all.csv $S/train.csv; for Q in val test; do head -1 $S/train.csv > $S/$Q.csv; done; done &&
+  tar cf $W/rooms.tar -C $P $(cd $P; ls -d Sim*)  # the next GPU run can use them, too
+}
+if rooms; then say "simulated rooms are ready"; else say "NO SIMULATED ROOMS, going on without the letter M"; IDEAS=${IDEAS/M/}; rm -rf $P/Sim*; fi
+MINUTES=$(python -c "import time; print(min($MINUTES, round((40000 - time.time() + $START) / 240 - 9)))")  # less if the rooms took long: a notebook is stopped after 12 hours
+say "$(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free, $(nproc) processor cores"
+echo "The third set of ideas. 16 small sonar layers, four at a time, $MINUTES minutes each, all with $ALWAYS (w walls are mirrors, g louder with distance). Every idea is on in half of them:"
+echo "O first finds the walls all around, then draws the picture, M also trains on simulated rooms, F with O: as few walls as possible, D some numbers left out at random,"
+echo "a starts from the average room, t hears before and after"
+OMP_NUM_THREADS=1 MALLOC_MMAP_MAX_=0 MALLOC_TRIM_THRESHOLD_=17179869184 MALLOC_TOP_PAD_=268435456 timeout 39000 python echo-depth/try_ideas.py --data $P --out $W --always $ALWAYS --ideas $IDEAS --minutes $MINUTES --jobs $(nproc) 2>&1 | grep --line-buffered -v "Warning\|warn"
 du -sh $W; say "ALL DONE"; touch /tmp/finished
 '''
-open("/tmp/run.sh", "w").write("export MINUTES=145 ALWAYS=wgt\n" + run)
+open("/tmp/run.sh", "w").write("export MINUTES=126 ALWAYS=wg IDEAS=OMFDat\n" + run)
 !bash /tmp/run.sh 2>&1
 import os
 assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"

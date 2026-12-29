@@ -38,11 +38,13 @@ p = argparse.ArgumentParser()
 p.add_argument("--authors_code", required=True)
 p.add_argument("--data", required=True)
 p.add_argument("--out", default=".")
+p.add_argument("--rig_only", action="store_true", help="stop after D, when rig.npz is saved")
 p.add_argument("--view", default="87,58", help="field of view of the depth camera in degrees: 87,58 = Paris, 85,54 = Berkeley")
 a = p.parse_args()
 torchaudio.load = lambda f: (torch.from_numpy(np.ascontiguousarray(sf.read(f, dtype="float32", always_2d=True)[0].T)), 44100)
 sys.path.insert(0, a.authors_code)
 from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
+import echo_model  # noqa: E402
 import sound  # noqa: E402
 
 FAR, SR, SPEED, HEAD = 30.0, sound.SR, sound.SPEED, sound.SEARCH
@@ -176,9 +178,13 @@ for n, (lo, hi) in enumerate(sound.BANDS):
 spec = torch.fft.rfft(pulse, 1024).abs().pow(2)
 print("  direct sound, dB per kHz from 0 to 22: left " + " ".join(f"{10 * np.log10(spec[0, int(k * 23.2):int((k + 1) * 23.2)].mean().item() + 1e-9):.0f}" for k in range(22))
       + " | right " + " ".join(f"{10 * np.log10(spec[1, int(k * 23.2):int((k + 1) * 23.2)].mean().item() + 1e-9):.0f}" for k in range(22)))
-np.savez(os.path.join(a.out, "rig.npz"), pulse=pulse.numpy(), fade=np.stack([level(q).numpy() for q in (0.1, 0.5, 0.9)]), size=size.numpy(),
+spot = echo_model.camera(depth[tr][::max(1, len(tr) // 2000), 2::4, 2::4], [float(v) for v in a.view.split(",")])
+print("  the depth camera: " + (f"tilted by {spot[0]:+.1f} degrees (+ = up), {spot[1]:.2f} m above the floor" if spot else "no floor stands out in the depth maps, so its height and tilt are not known"))
+np.savez(os.path.join(a.out, "rig.npz"), camera=np.array(spot or (np.nan, np.nan)), pulse=pulse.numpy(), fade=np.stack([level(q).numpy() for q in (0.1, 0.5, 0.9)]), size=size.numpy(),
          middle=np.percentile([d[d > 0].median() for d in depth[tr] if (d > 0).any()], range(101)))
 print("  middle distance of a picture, 5/25/50/75/95%: " + "/".join(f"{v:.1f}" for v in np.load(os.path.join(a.out, "rig.npz"))["middle"][[5, 25, 50, 75, 95]]) + " m")
+if a.rig_only:
+    sys.exit()
 
 ears, turn = lambda x: x.flip(1), lambda x: x.flip(2)  # mirrored room: the ears change places, every delay changes its sign
 known = pool((depth > 0).float()[:, None], 32)
