@@ -1,0 +1,23 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+B=$(dirname $B)
+if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
+cd /tmp
+timeout 300 git clone -q https://github.com/zekai12/echo-depth.git
+{ grep -q -- "every moment hears all others" echo-depth/try_ideas.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+python -c "import soundfile" 2> /dev/null || timeout 600 pip install -q soundfile
+W=/kaggle/working/ideas3; P=/tmp/rooms; mkdir -p $W; export PYTHONUNBUFFERED=1
+echo "Every recording from Berkeley: training on one floor, validation on another part of it, test on a floor that is never heard before"
+timeout 7200 python echo-depth/berkeley_rooms.py --bv1 $B --n 0 --n_val 800 --n_test 1200 --keep_far --workers 8 --out $P
+say "all recordings are ready, $(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free, $(nproc) processor cores"
+echo "The third set of ideas. 16 small sonar layers, four at a time, $MINUTES minutes each, all with $ALWAYS (w walls are mirrors, g louder with distance, t hears before and after)."
+echo "Letters in the names: d neighbour directions sound alike, e every moment hears all others, i the distances of a tile compare notes, j weights pulled towards zero,"
+echo "o sound against the average sound, q the corners with floor and ceiling echo too, y blends of two recordings, z one ear switched off at times"
+OMP_NUM_THREADS=1 timeout 41000 python echo-depth/try_ideas.py --data $P --out $W --always $ALWAYS --ideas deijoqyz --minutes $MINUTES --jobs $(nproc) 2>&1 | grep --line-buffered -v "Warning\|warn"
+du -sh $W; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write("export MINUTES=145 ALWAYS=wgt\n" + run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"

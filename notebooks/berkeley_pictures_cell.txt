@@ -1,0 +1,25 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+F=$(find /kaggle/input -maxdepth 6 -path "*/full/x_s0/test_odds_mirror.npy.gz" | head -1); test -n "$F" || { echo "MISSING INPUT: echo-depth-berkeley-full" >&2; exit 1; }
+B=$(dirname $B); F=$(dirname $(dirname $F))
+if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
+cd /tmp
+for U in AmandineBtto/Batvision-Dataset zekai12/echo-depth; do timeout 300 git clone -q https://github.com/$U.git; done
+{ grep -q -- "--sure" echo-depth/gallery_bv2.py && grep -q -- "walk" echo-depth/moving_bv2.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+python -c "import soundfile" 2> /dev/null || timeout 600 pip install -q soundfile
+AC=/tmp/Batvision-Dataset/UNetSoundOnly; W=/kaggle/working/pictures; P=/tmp/rooms; mkdir -p $W; export PYTHONUNBUFFERED=1
+timeout 3600 python echo-depth/berkeley_rooms.py --bv1 $B --n 8 --n_val 8 --n_test 0 --keep_far --workers 8 --out $P
+say "the 5,038 test recordings are ready"
+read -r TEAM RUNS < <(python -c "import json, os; t = json.load(open('$F/teams/teams.json')); k = max(t, key=lambda n: t[n]['val_d1']); print(k, *['$F/' + os.path.basename(r) for r in t[k]['runs']])")
+FLAT=(); if [ -f $F/flat/test_preds.npy ]; then FLAT=(--third_runs $F/flat --third_name "with flat walls"); fi
+echo "Before: the best recipe so far, one run. After: the best team of last night ($TEAM: $(for R in $RUNS; do basename $R; done | tr '\n' ' ')), then the same with flat walls. Eight random recordings from eight walks on a floor that no model has heard."
+timeout 5400 python echo-depth/gallery_bv2.py --authors_code $AC --data $P --berkeley --runs $F/x_s0 --new_runs $RUNS "${FLAT[@]}" --sure --name "best recipe so far" --new_name "new models" --out $W 2>&1 | grep -v Warning
+say "what if the robot remembers its last answers? (an easier task than the published one: more than one echo)"
+timeout 14400 python echo-depth/moving_bv2.py --authors_code $AC --data $P --runs $RUNS --max_depth 12 2>&1 | grep -v Warning || echo "MEMORY TEST FAILED, the pictures are saved"
+ls -la $W | awk 'NR > 3 {print $5, $9}'; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write(run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"
