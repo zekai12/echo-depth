@@ -30,6 +30,7 @@ p.add_argument("--n_val", type=int, default=-1, help="the same for validation (d
 p.add_argument("--n_test", type=int, default=-1, help="the same for the test (default: a tenth of --n)")
 p.add_argument("--in_a_row", type=int, default=1, help="choose the validation recordings in stretches of so many that follow each other, so that a network can hear earlier echoes, too (train_bv2.py --context)")
 p.add_argument("--before", type=int, default=0, help="also write so many recordings before each chosen validation and test recording, for a network that remembers. They are in before.csv, only to be heard, not to be scored")
+p.add_argument("--after", type=int, default=0, help="the same with the recordings after each chosen one (same_moment.py needs one)")
 p.add_argument("--all_floors", action="store_true", help="to practise for another building: the test floor joins the training recordings (more rooms). Validation and test are then different walks of the validation part")
 p.add_argument("--keep_far", action="store_true", help="pixels at 12 m or more count as 12 m instead of unknown")
 p.add_argument("--shift", type=int, default=634)
@@ -71,9 +72,9 @@ if __name__ == "__main__":
         n = min(n or len(t), len(t)) // row
         pick = np.linspace(0, len(t) - row, n).round().astype(int)[:, None] + np.arange(row)                # evenly spread over the table
         pick = np.unique(pick)
-        if a.before and name != "train":
+        if (a.before or a.after) and name != "train":
             number = {s: i for i, s in enumerate(time)}                                                      # every walk has its own million, every recording its own second
-            extra = np.setdiff1d([number[time[i] - k] for i in pick for k in range(1, a.before + 1) if time[i] - k in number], pick).astype(int)
+            extra = np.setdiff1d([number[time[i] - k] for i in pick for k in [*range(1, a.before + 1), *range(-a.after, 0)] if time[i] - k in number], pick).astype(int)
             only_heard.append((name, t.iloc[extra], time[extra]))
         t, walk, time = t.iloc[pick], walk.iloc[pick], time[pick]
         ids = range(len(jobs), len(jobs) + len(t))
@@ -91,7 +92,7 @@ if __name__ == "__main__":
                 jobs.append((len(jobs), left, right, depth))
                 rows.append((jobs[-1][0], s, "Berkeley/audio/", f"{jobs[-1][0]}.wav", "Berkeley/depth/", f"{jobs[-1][0]}.npy", name))
         pd.DataFrame(rows, columns=["index", "time", "audio path", "audio file name", "depth path", "depth file name", "part"]).to_csv(os.path.join(WHERE, "before.csv"), index=False)
-        print(f"{len(rows)} more recordings from just before the chosen ones, only to be heard")
+        print(f"{len(rows)} more recordings from just before {'or after ' if a.after else ''}the chosen ones, only to be heard")
     with multiprocessing.get_context("fork").Pool(a.workers) as pool:
         known, far = np.mean(list(pool.imap_unordered(one, jobs, chunksize=16)), axis=0)
     print(f"{len(jobs)} Berkeley recordings in {a.out}, distance known for {100 * known:.0f}% of the pixels" + (f", {100 * far:.0f}% are 12 m or farther" if a.keep_far else "") + ", with photos" * PHOTOS)

@@ -150,6 +150,37 @@ def earlier(room, time, n, seconds, every=1, steps=False):
     return out
 
 
+def with_movement(x, moved):
+    """The movement (recordings, echoes, 3) travels with the pictures: the first numbers of one more channel at their end."""
+    last = x.new_zeros(len(x), 1, *x.shape[2:])
+    last[:, 0, 0, :moved[0].numel()] = moved.flatten(1).to(x)
+    return torch.cat([x, last], 1)
+
+
+def without_movement(x, echoes):
+    return x[:, :-1], x[:, -1, 0, :3 * echoes].float().unflatten(1, (echoes, 3))
+
+
+def movement(steps, room, time, n, every=1):
+    """Where was the robot 1, 2 ... n times `every` recordings earlier, seen from where it is now? steps: the part of a table from how_far.py --path, one row
+    for every recording: how it moved since the one before it. Returns (recordings, n, 3): metres to the right and ahead, radians that it has turned to the
+    right since, and (recordings, n): is that known? One step that is not known (or fits badly) hides everything before it."""
+    import numpy as np
+    went = {k: v for k, v in zip(zip(steps["place"], np.round(steps["time"]).astype(np.int64)), zip(steps["ahead"], steps["side"], steps["turned"], steps["fits"]))}
+    out, known = np.zeros((len(room), n, 3), np.float32), np.zeros((len(room), n), bool)
+    for i, (r, t) in enumerate(zip(room, np.round(time).astype(np.int64))):
+        x = z = by = 0.0
+        for k in range(1, every * n + 1):
+            ahead, side, turned, fits = went.get((r, t - k + 1), (0, 0, 0, 0))
+            if not fits >= 0.4:
+                break
+            right, front = ahead * math.sin(turned) - side * math.cos(turned), -ahead * math.cos(turned) - side * math.sin(turned)
+            x, z, by = x + right * math.cos(by) - front * math.sin(by), z + right * math.sin(by) + front * math.cos(by), by + turned
+            if k % every == 0:
+                out[i, k // every - 1], known[i, k // every - 1] = (x, z, by), True
+    return out, known
+
+
 class Tidy(nn.Module):
     """A small U-Net in 3D (distance, up/down, left/right): a strong echo from one spot says where the rest of that wall is."""
     def __init__(self, c, wider=(1.5, 2)):
@@ -614,6 +645,8 @@ class Beam(nn.Module):
     def forward(self, x, moved=None):
         if moved is not None:                                                        # stays until the next time: other parts of a larger network do not know it
             self.outline.moved = moved
+        elif self.before and self.outline.known and x.shape[1] > sum(self.kinds) * (1 + self.before):  # it came with the pictures, see with_movement
+            x, self.outline.moved = without_movement(x, self.before)
         # training with again: keep only what goes from step to step and work the rest out again for the gradients. Same numbers, much less memory
         once, twice = lambda f, *v: f(*v), lambda f, *v: checkpoint(f, *v, use_reentrant=False, preserve_rng_state=self.drop.p > 0)
         do = twice if self.again is True and torch.is_grad_enabled() else once

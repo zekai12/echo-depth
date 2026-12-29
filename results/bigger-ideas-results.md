@@ -2,15 +2,16 @@
 
 Everything on this page is simulation. It says which ideas are worth a test, not how well the network sees a real room.
 
-**A warning from the real recordings (29 December):** the first eight ideas from the simulated rooms have now been tested on the Berkeley recordings (16 small networks, 39,564 recordings, 10 hours without a graphics card). None of them helps, every effect is below 1 point. Two of them had brought 5 and 4 points in the simulated rooms: walls that are mirrors, and echoes made louder with distance. So a gain on this page only counts once it is shown on real recordings.
+**A warning from the real recordings (29 December):** the first eight ideas from the simulated rooms have now been tested on the Berkeley recordings (16 small networks, 39,564 recordings, see berkeley-ideas-results.md). At the end of the training none of them helps, every effect is below 1 point. Walls that are mirrors bring 3.4 points after the first 6,000 recordings, nearly as much as in the simulated rooms, but then the networks without them catch up. Echoes made louder with distance bring nothing. So a gain on this page only counts once it is shown on real recordings, at the end of a long training.
 
 ## In short
 - More than half of the lost points are on plain walls, not on furniture. So the sonar layer got a new part that first works out which walls are there, all around the robot, and only then draws the picture. In rooms from my own simulator it brings 3 to 5 points in every training, short or long (test d1 0.710 instead of 0.676 in the long ones). In harder rooms from another program it is 1 point (0.821 instead of 0.811).
-- The same number of recordings from 1,600 rooms instead of 16 brings 3 more points when the training is long (0.741). So the real training lacks places, not recordings. Rooms from the simulator, mixed in although they sound like another recorder, brought about 2 points in my own rooms and nothing in the harder ones (one try each).
+- In my own rooms the same number of recordings from 1,600 rooms instead of 16 brings 3 more points when the training is long (0.741). In the harder rooms the step from 4 to 16 rooms brings 2 to 3 points, from 8 to 16 almost nothing. So it is open if the real training lacks rooms. The next notebook asks the real recordings.
+- Rooms from the simulator, mixed in although they sound like another recorder, brought about 2 points in my own rooms and nothing in the harder ones (one try each).
 - In the harder rooms, what faces the robot is nearly solved: walls 94% right, furniture 87%. 61% of all lost points are walls and furniture that are turned away, they send no clear echo back. A robot that moves can hear them from another side.
 - Simulated rooms sound more real now: every surface has a measured material, and a copy of the real recorder hears them, measured from its own recordings and depth maps (a digital twin). A network that only ever learned from such rooms gets 0.81 in a test world that it has never heard, 0.64 without the copy and the fitted loudness, 0.86 if it learned from real recordings of that world. Mixed into a training on the real recordings of that world, such rooms bring 0.8 points. Without the copy they had cost 1.7.
 - A robot that remembers its last three echoes hears 2 to 3 points more, if it knows how it has moved and has moved about 30 cm in between. It can hear its own movement, the way to 2 cm and the turning to 4 degrees, by comparing two echoes and two maps of walls. With that the gain is only about 1 point, and that is not certain yet.
-- Little or nothing: a sharper picture of what both ears hear, a teacher that sees photos, learning from echoes without depth maps, two recordings laid over each other, and asking the network again with stretched recordings.
+- Little or nothing: also learning what is beside and behind the robot, a sharper picture of what both ears hear, a teacher that sees photos, learning from echoes without depth maps, two recordings laid over each other, and asking the network again with stretched recordings.
 - My simulated rooms are boxes with walls like mirrors, and that is exactly what the new part assumes. The harder rooms show that the gain gets smaller when this is not so. The next test is on real recordings.
 
 ![Points right in new rooms during the training, and by what the points show](../figures/walls-first.png)
@@ -111,7 +112,7 @@ The same number of recordings (1,600), but from more rooms:
 
 - In a short training every recording is heard three times, in a long one 16 times. Then the network starts to know its 16 rooms by heart: walls first gets 81% of the points in rooms from the training and 69% in new ones (without the mirrored recording).
 - What gets better with 1,600 rooms, one walls first network each: walls 80% to 83% right, floor 72% to 83%, ceiling 39% to 70%, and the answer fits the room behind the robot in 7% of the recordings instead of 11%. Furniture stays at 45%.
-- So what the real training lacks is not recordings but places. That fits the first run in Berkeley: four times more recordings from the same rooms brought nothing.
+- So in these rooms it is not recordings that are missing but places. That fits the first run in Berkeley: four times more recordings from the same rooms brought nothing. In the harder rooms it is less clear, see "Rooms or recordings?" below.
 
 ### Two ways to more places, and other ways against learning by heart
 - **Simulated rooms mixed in** (letter M in try_ideas.py, `--data` with extra places in train_bv2.py). Here the 16 rooms play the real recordings, and the other rooms come from simulate_rooms.py, so they sound like another recorder. Half of the recordings of every step came from there. One long training: 0.702 in validation and 0.729 in the test, against 0.692 and 0.710 without. For the real training the simulator copies the sound of the real recorder first (listen_bv2.py).
@@ -214,6 +215,24 @@ All echoes 3 dB louder, a random change of 2 dB at every pitch or 5 mm more way 
 
 One more thing is only switched on for the real recorder. An echo that comes back from ahead after two bounces between facing walls left the loudspeaker to the back, where it is much weaker. The third world does not have this effect (my script for it lets every echo leave in the direction it comes back from), so this part is checked by following 7,100 echoes around the room, but not by a training.
 
+## Rooms or recordings? The same question in the harder rooms
+The third test world (rooms from another program, heard by measured ears), one training each, all equally long (every network hears 12,000 recordings), with the mirrored recording:
+
+| what the network learns from | val d1 | test d1 |
+|---|---|---|
+| 100 recordings from 16 rooms | 0.769 | 0.784 |
+| 400 recordings from 4 rooms | 0.791 | 0.804 |
+| 400 recordings from 16 rooms | 0.825 | 0.822 |
+| 800 recordings from 8 rooms | 0.838 | 0.835 |
+| 800 recordings from 16 rooms | 0.839 | 0.838 |
+| 1,600 recordings from 16 rooms | 0.846 | 0.842 |
+| 400 recordings from 4 rooms, and half of the training from simulated rooms with a copy of the recorder | 0.834 | 0.827 |
+
+- Both count. With only 4 rooms the network loses 2 to 3 points against 16 rooms with the same number of recordings. But 8 rooms are nearly as good as 16 (less than half a point, that can be chance).
+- More places in the same 16 rooms: 400, 800 and 1,600 recordings give 0.825, 0.839 and 0.846 in validation. The steps get smaller.
+- Simulated rooms help most when there are few real ones: +4 and +2 points with 4 rooms, only +0.8 and +0.3 with 16.
+- The next notebook asks the real recordings the same: `try_ideas.py` can now learn from every 2nd, 4th or 8th walk of the robot only (letters 2, 4 and 8), or from every 8th recording of all walks (letter 9), and prints what twice as many walks would bring.
+
 ## A robot that remembers
 A robot sends a chirp every half second and moves on a little in between, so it hears every wall from several places. A wall that is really there fits all of these echoes: when the robot moves on, a wall ahead comes nearer and a wall behind goes away.
 
@@ -247,6 +266,18 @@ But some answers are far off, and the errors add up over three echoes: 13 cm and
 ### And on the real walks?
 In Berkeley nobody wrote down the movement. But two depth maps in a row tell it: `how_far.py --path` looks for the movement that lays the earlier map on the later one, step by step, and for a path that does not jump. In simulated walks the place 1 m back is then off by 2 cm with clean depth maps and by 7 cm with rough ones, and the turning by less than 1 degree. So one of the next notebooks can ask what remembering brings on the real walks if the robot had wheel sensors and a gyroscope, as most robots do (`try_ideas.py --moved`). The code of that notebook was tried in simulated walks first: 0.745 and 0.796 (validation and test) with one echo, 0.768 and 0.819 with memory.
 
+### A map from the echoes, without any training
+Robots with sonar rarely trust a single echo. They lay the answers for many echoes over each other on a map, and what several of them agree on counts. `map_bv2.py` does that with the odds that a trained network gives for every echo and with the movement from `how_far.py`. Nothing is trained. 63 simulated walks through new rooms, 756 recordings, one small network with walls first:
+
+| what the answer is made of | d1 | RMSE |
+|---|---|---|
+| one echo | 0.754 | 0.741 m |
+| also the answers for one or two echoes from before, 30 cm or more back | 0.767 (+0.013, 95% +0.007 to +0.021) | 0.736 m |
+| also as many from after it: a map made when the walk is over | 0.784 (+0.030) | 0.710 m |
+| from before, but with a wrong movement (as a check) | +0.002 | |
+
+How many echoes are used and how much they count was chosen on the other half of the walks. The script also draws the floor plan of a whole walk, a 3D model and a short film, only from the echoes. In the simulated rooms 76 to 80% of the places where the camera sees something are marked on the plan, and 95% of the free places stay free. Scores with several echoes must not be compared with published ones, which hear one echo.
+
 ### The same with the sonar layer as it was
 A map of the last answers, without any training: in 40 simulated walks (12 recordings each, 40 cm apart) the network answered for every recording alone, and the answers were then put on a map of the room. The movement of the robot was known exactly.
 
@@ -267,6 +298,17 @@ A network that hears several echoes at once: 80 walks in 16 rooms to learn from,
 | the three before, and how the robot moved | 1 | 0.693 (+0.021 +-0.021) | 0.615 (-0.015 +-0.021) |
 
 About one point, and none of these differences is certain. A wall that is hard to hear from one place is mostly just as hard to hear 40 cm further on, so the mistakes repeat themselves.
+
+## A picture all around: no gain
+The camera only shows what is ahead, but the echoes also come from the side and from behind. A robot on its walk has seen these places a little earlier, or sees them a little later. So the network could learn three more pictures from every recording: what is to the right, behind and to the left. The walls first layer can draw them, its map goes all around. In the third test world, with the true pictures to all sides:
+
+| | val d1 | test d1 |
+|---|---|---|
+| learns what is ahead | 0.842 | 0.839 |
+| also learns the other three pictures, each counts a tenth | 0.844 (+0.002, 95% -0.006 to +0.009) | 0.843 (+0.004, -0.003 to +0.011) |
+| each counts three tenths | 0.846 (+0.004, -0.004 to +0.013) | 0.839 (+0.000, -0.008 to +0.009) |
+
+Nothing, not even with perfect pictures. Again the network does not lack answers, it lacks rooms.
 
 ## Two ideas that brought little
 All of them with the sonar layer as it was before the walls first layer. The difference is always to the same network without the idea.
