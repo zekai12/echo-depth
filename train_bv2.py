@@ -190,6 +190,7 @@ p.add_argument("--cache", action="store_true", help="keep the processed Paris da
 p.add_argument("--fresh", action="store_true", help="keep only the sound in memory and make the pictures of sound.py on the graphics card, batch by batch: for tens of thousands of recordings")
 p.add_argument("--share", default="", help="folder for the processed data, one per data set: the first run fills it, runs at the same time or later use the same copy (with --line_up, --views or --delay)")
 p.add_argument("--epoch_size", type=int, default=0, help="recordings per epoch, a new random choice every time (0 = all): large training sets are then checked on validation more often")
+p.add_argument("--sim_share", type=float, default=0, help="with --epoch_size: this share of every epoch comes from the simulated rooms (places whose name starts with Sim), e.g. 0.5. 0 = all recordings are drawn equally often")
 p.add_argument("--fixed_batches", action="store_true", help="reuse the same batches every epoch, as all runs before 2026-12-22 did")
 p.add_argument("--ema", type=float, default=0.0, help="decay per step of an exponential moving average of the weights (0 = off), used for validation, best.pt and test")
 p.add_argument("--average", type=float, default=0.0, help="also try the average of the weights over the end of the training: 2 = about its last fifth, 7 = its last tenth (0 = off)")
@@ -209,6 +210,7 @@ p.add_argument("--context_s", type=float, default=2.1, help="how many seconds ba
 p.add_argument("--context_every", type=int, default=1, help="with --context: only every second (third ...) of the earlier echoes, so that the robot has moved farther in between")
 p.add_argument("--remember", default="", help="with --context and --outline: look for every wall in the earlier echoes, for these movements in metres per recording, e.g. 0,0.12,0.25,0.4,0.55")
 p.add_argument("--remember_turns", default="0", help="with --remember: and for these turns to the right in degrees per recording, e.g. --remember_turns=-8,0,8")
+p.add_argument("--moved", default="", help="with --context and --outline: look for every wall in the earlier echoes, where it was then. The movement is known, from this file (how_far.py --path). A robot knows it from its wheels and a gyroscope")
 p.add_argument("--vote", action="store_true", help="with --remember: a map of the walls for every movement, and all walls together vote for the movement that fits")
 p.add_argument("--stretch", type=float, default=0.0, help="training: half of the samples become a room up to this many times bigger or smaller (e.g. 1.3, 0 = off)")
 p.add_argument("--mixup", type=float, default=0.0, help="training: blend pairs of samples, strength of the Beta distribution (e.g. 0.2, 0 = off)")
@@ -255,8 +257,10 @@ assert a.beam or not (a.walls or a.outline), "--walls and --outline need --beam"
 assert not a.click or (a.delay and a.line_up), "--click needs --delay and --line_up"
 assert not a.meet or (a.beam and a.line_up and not (a.context or a.stretch)), "--meet needs --beam and --line_up, and does not go with --context or --stretch"
 assert not a.remember or (a.context and a.outline and a.context_s >= a.context * a.context_every), "--remember needs --context, --outline and a --context_s that is long enough"
+assert not a.moved or (a.context and a.outline and a.context_s >= a.context * a.context_every and not (a.remember or a.stretch or a.mixup)), "--moved needs --context, --outline and a --context_s that is long enough, and does not go with --remember, --stretch or --mixup"
+assert not a.sim_share or a.epoch_size, "--sim_share needs --epoch_size"
 assert not a.vote or a.remember, "--vote needs --remember"
-MOVES = [(float(v) * a.context_every, float(np.radians(float(b))) * a.context_every) for v in a.remember.replace(",", " ").split() for b in a.remember_turns.replace(",", " ").split()]  # per echo that is heard
+MOVES = "known" if a.moved else [(float(v) * a.context_every, float(np.radians(float(b))) * a.context_every) for v in a.remember.replace(",", " ").split() for b in a.remember_turns.replace(",", " ").split()]  # per echo that is heard
 if new_sound:
     import sound  # noqa: E402
 assert not (a.fresh or a.share) or (new_sound and not a.overfit), "--fresh and --share need --line_up, --views or --delay"
@@ -443,6 +447,7 @@ class Cached(torch.utils.data.Dataset):
     """All samples of a dataset, processed once and kept in memory. norm: (mean, sd) maps for the audio, or None.
     x: the input pictures, if they are ready already. name: of the table, for --share."""
     earlier = None  # --context: for every sample the numbers of the samples before it
+    moved = None    # --moved: for every sample where the robot was back then
     code = None     # --teacher: the teacher's code for every sample, normal and mirrored
     goal = None     # --teacher_odds: the teacher's odds for every sample, 32 x 32 tiles
 
@@ -473,11 +478,19 @@ class CachedBatches:
 
     def __iter__(self):
         torch.empty((), dtype=torch.int64).random_(generator=self.g)  # a DataLoader draws one number first: same order
-        order = torch.randperm(len(self.ds), generator=self.g)[:a.epoch_size or None] if self.shuffle else torch.arange(len(self.ds))
+        order = torch.randperm(len(self.ds), generator=self.g) if self.shuffle else torch.arange(len(self.ds))
+        if self.shuffle and a.sim_share:
+            made, n = torch.from_numpy(self.ds.instances["audio path"].str.startswith("Sim").values)[order], round(a.sim_share * a.epoch_size)
+            order = torch.cat([order[made][:n], order[~made][:a.epoch_size - n]])
+            order = order[torch.randperm(len(order), generator=self.g)]
+        elif self.shuffle:
+            order = order[:a.epoch_size or None]
         for idx in order.split(a.batch_size):
             x = self.ds.x[idx].float()  # some are kept with 16 bits to save memory
             if self.ds.earlier is not None:
                 x = torch.cat([x] + [self.ds.x[e[idx]] for e in self.ds.earlier], 1)
+            if self.ds.moved is not None:
+                x.moved = self.ds.moved[idx]  # for ready(), which puts it behind the pictures
             yield x, self.ds.y[idx].float(), *[v[idx] for v in (self.ds.code, self.ds.goal) if v is not None]
 
 
@@ -599,10 +612,13 @@ def sound_pictures(ds, name):
 
 def ready(audio):
     """A batch as the network wants to see it."""
+    moved = getattr(audio, "moved", None)
     if not a.fresh:
-        return by_kind(audio.to(device).unflatten(1, (ECHOES, -1))) if new_sound and a.context else audio[:, pick].to(device)
-    x = raw_pictures(audio.to(device).unflatten(1, (ECHOES, 2)).flatten(0, 1))
-    return by_kind(torch.cat([to_scale(x[:, k], n) for n, k in enumerate(KINDS)], 1).unflatten(0, (-1, ECHOES)))
+        x = by_kind(audio.to(device).unflatten(1, (ECHOES, -1))) if new_sound and a.context else audio[:, pick].to(device)
+    else:
+        x = raw_pictures(audio.to(device).unflatten(1, (ECHOES, 2)).flatten(0, 1))
+        x = by_kind(torch.cat([to_scale(x[:, k], n) for n, k in enumerate(KINDS)], 1).unflatten(0, (-1, ECHOES)))
+    return x if moved is None else echo_model.with_movement(x, moved)
 
 
 def BatvisionV2Dataset(cfg, f, location_blacklist=None, _V2=BatvisionV2Dataset):  # same call for both datasets
@@ -684,6 +700,11 @@ if a.context:
         every = pd.concat([r, extra], ignore_index=True)
         ds.earlier = echo_model.earlier(every["audio path"].str.split("/").str[0].values, pd.to_numeric(every["time"]).values, a.context, a.context_s, a.context_every,
                                          steps=all(d == "Berkeley" or d.startswith("Sim") for d in ALL_LOCS))[:, :len(ds)]
+        if a.moved:
+            assert all(d == "Berkeley" or d.startswith("Sim") for d in ALL_LOCS), "--moved needs recordings whose time counts the steps (berkeley_rooms.py)"
+            path = pd.read_csv(a.moved)
+            moved, known = echo_model.movement(path[path["part"] == part], r["audio path"].str.split("/").str[0].values, pd.to_numeric(r["time"]).values, a.context, a.context_every)
+            ds.moved, ds.earlier = torch.from_numpy(moved), np.where(known.T, ds.earlier, np.arange(len(ds)))
         used = np.unique(ds.earlier[ds.earlier >= len(ds)])  # only those of them that are heard
         if len(used):
             class OnlyHeard:
@@ -699,8 +720,8 @@ if a.context:
 def now_only(x):
     """Take the earlier echoes away: the present one in their place."""
     if new_sound:
-        kinds = x.split([2 * ECHOES] * len(VIEWS) + [ECHOES] * (a.delay > 0), 1)
-        return torch.cat([k[:, :k.shape[1] // ECHOES].repeat(1, ECHOES, 1, 1) for k in kinds], 1)
+        kinds = x[:, :len(pick)].split([2 * ECHOES] * len(VIEWS) + [ECHOES] * (a.delay > 0), 1)
+        return torch.cat([k[:, :k.shape[1] // ECHOES].repeat(1, ECHOES, 1, 1) for k in kinds] + [x[:, len(pick):]], 1)
     return x[:, :2].repeat(1, a.context + 1, 1, 1)
 
 
@@ -712,7 +733,10 @@ def mirror(x):
         return x.unflatten(1, (-1, 2)).flip(2).flatten(1, 2)
     if new_sound:  # swap the ears in every view; a delay picture is turned upside down
         n = LOUD
-        return torch.cat([x[:, :n].unflatten(1, (-1, 2)).flip(2).flatten(1, 2), x[:, n:].flip(-2)], 1)
+        if a.moved:  # and the robot went left instead of right
+            x, moved = echo_model.without_movement(x, a.context)
+        y = torch.cat([x[:, :n].unflatten(1, (-1, 2)).flip(2).flatten(1, 2), x[:, n:].flip(-2)], 1)
+        return echo_model.with_movement(y, moved * moved.new_tensor([-1, 1, -1])) if a.moved else y
     if x.shape[1] == 4:
         return torch.cat([x[:, [1, 0, 2]], -x[:, 3:4]], dim=1)
     return x[:, [1, 0]]
@@ -756,11 +780,12 @@ if a.beam:
         found = echo_model.camera(torch.stack([torch.as_tensor(train_set[i][1][0][2::4, 2::4]) for i in np.unique(np.linspace(0, len(train_set) - 1, 2000).astype(int))]) * MAX_D, [float(v) for v in a.view.split(",")])
         print("the camera: " + (f"tilted by {found[0]:+.1f} degrees (+ = up), {found[1]:.2f} m above the floor" if found else "no floor stands out in the training maps, so taken as not tilted"))
         a.tilt = found[0] if found else 0
-    n_echo = 1 if a.remember else ECHOES                     # the same ears for every echo, or all echoes at once
+    memory = bool(a.remember or a.moved)
+    n_echo = 1 if memory else ECHOES                     # the same ears for every echo, or all echoes at once
     beam = echo_model.Beam([2 * n_echo] * len(VIEWS) + [n_echo] * (a.delay > 0), [SOUND["t0"][k] for k in first], [SOUND["per_m"][k] for k in first], a.bins, MAX_D,
-                            view=[float(v) for v in a.view.split(",")], walls=a.walls, turn=a.wall_step, size=a.beam_size, again=(not a.faster) or (bool(a.remember) and "before"), whole=a.whole, drop=a.drop, room=room,
+                            view=[float(v) for v in a.view.split(",")], walls=a.walls, turn=a.wall_step, size=a.beam_size, again=(not a.faster) or (memory and "before"), whole=a.whole, drop=a.drop, room=room,
                             bands=a.bands, before_after=[int(g) for g in a.gaps.split(",")] if a.before_after else (), picture=a.picture, deeper=a.deeper, find_ears=a.find_ears,
-                            all_moments=a.all_moments, along_ray=a.along_ray, smooth=a.smooth, corners=corners, outline=a.outline, meet=meet, before=a.context if a.remember else 0, moves=MOVES, vote=a.vote, tilt=float(a.tilt))
+                            all_moments=a.all_moments, along_ray=a.along_ray, smooth=a.smooth, corners=corners, outline=a.outline, meet=meet, before=a.context if memory else 0, moves=MOVES, vote=a.vote, tilt=float(a.tilt))
     net = echo_model.WithBeam(net, beam, echo_model.Edges(a.bins) if a.edges else None)
     print(f"beam layer, {sum(p.numel() for p in beam.parameters()) / 1e6:.2f} M parameters")
 net = net.to(device)
@@ -1066,7 +1091,7 @@ if not a.test_only:
                 ears = LOUD
                 for ear, gone in ((0, off & left), (1, off & ~left)):
                     audio[:, ear:ears:2] = audio[:, ear:ears:2].masked_fill(gone[:, None, None, None], 0.0)
-                audio[:, ears:] = audio[:, ears:].masked_fill(off[:, None, None, None], 0.0)
+                audio[:, ears:len(pick)] = audio[:, ears:len(pick)].masked_fill(off[:, None, None, None], 0.0)
             if a.freq_mask:  # SpecAugment style: hide one random frequency band per sample
                 F = audio.shape[-2]
                 width = torch.randint(0, a.freq_mask + 1, (audio.shape[0], 1), device=device)

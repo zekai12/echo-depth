@@ -6,7 +6,7 @@ B=$(dirname $B); F=$(dirname $(dirname $F))
 if nvidia-smi -L > /dev/null 2>&1; then echo "WRONG ACCELERATOR: choose None, this notebook should not use up GPU hours"; exit 1; fi
 cd /tmp
 for U in AmandineBtto/Batvision-Dataset zekai12/echo-depth; do timeout 300 git clone -q https://github.com/$U.git; done
-{ grep -q -- "--sure" echo-depth/gallery_bv2.py && grep -q -- "walk" echo-depth/moving_bv2.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+{ test -f echo-depth/map_bv2.py && grep -q -- "--sure" echo-depth/gallery_bv2.py && grep -q -- "walk" echo-depth/moving_bv2.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
 python -c "import soundfile" 2> /dev/null || timeout 600 pip install -q soundfile
 AC=/tmp/Batvision-Dataset/UNetSoundOnly; W=/kaggle/working/pictures; P=/tmp/rooms; mkdir -p $W; export PYTHONUNBUFFERED=1
 timeout 3600 python echo-depth/berkeley_rooms.py --bv1 $B --n 8 --n_val 8 --n_test 0 --keep_far --workers 8 --out $P
@@ -15,7 +15,11 @@ read -r TEAM RUNS < <(python -c "import json, os; t = json.load(open('$F/teams/t
 FLAT=(); if [ -f $F/flat/test_preds.npy ]; then FLAT=(--third_runs $F/flat --third_name "with flat walls"); fi
 echo "Before: the best recipe so far, one run. After: the best team of last night ($TEAM: $(for R in $RUNS; do basename $R; done | tr '\n' ' ')), then the same with flat walls. Eight random recordings from eight walks on a floor that no model has heard."
 timeout 5400 python echo-depth/gallery_bv2.py --authors_code $AC --data $P --berkeley --runs $F/x_s0 --new_runs $RUNS "${FLAT[@]}" --sure --name "best recipe so far" --new_name "new models" --out $W 2>&1 | grep -v Warning
-say "what if the robot remembers its last answers? (an easier task than the published one: more than one echo)"
+say "what if the robot lays its last answers over each other like a sonar map? It has to know how it moved for that, here from the depth maps (an easier task than the published one: more than one echo)"
+timeout 3600 python echo-depth/how_far.py --data $P --view 85,54 --steps "" --path /tmp/path.csv --jobs $(nproc) 2>&1 | grep -v Warning || echo "MOVEMENT NOT FOUND, going on"
+ODDS=(); for R in $RUNS; do ODDS+=($R/test_odds_mirror.npy.gz); done
+timeout 7200 python echo-depth/map_bv2.py --data $P --path /tmp/path.csv --odds "${ODDS[@]}" --out $W 2>&1 | grep -v Warning || echo "SONAR MAP FAILED, the pictures are saved"
+say "the same without knowing the movement"
 timeout 14400 python echo-depth/moving_bv2.py --authors_code $AC --data $P --runs $RUNS --max_depth 12 2>&1 | grep -v Warning || echo "MEMORY TEST FAILED, the pictures are saved"
 ls -la $W | awk 'NR > 3 {print $5, $9}'; say "ALL DONE"; touch /tmp/finished
 '''

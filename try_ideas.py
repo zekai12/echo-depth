@@ -44,7 +44,8 @@ ALL = {"w": "walls are mirrors", "g": "louder with distance", "h": "holes: their
        "y": "blends of two recordings", "z": "one ear switched off at times",
        "O": "first finds the walls all around", "S": "a sharper picture of both ears",
        "T": "also two rooms at once", "F": "as few walls as possible (with O)", "D": "some numbers left out at random",
-       "M": "also simulated rooms", "R": "remembers three echoes (with O)"}
+       "M": "also simulated rooms", "R": "remembers three echoes (with O)",
+       "2": "only every second walk", "4": "only every fourth walk", "8": "only every eighth walk", "9": "all walks, every eighth recording"}
 p = argparse.ArgumentParser()
 p.add_argument("--data", required=True, help="places whose name starts with Sim are only used by letter M, if there are also others")
 p.add_argument("--out", required=True)
@@ -96,6 +97,14 @@ def table(part, sim=False):
             out.append(pd.read_csv(f).assign(place=place))
     assert out, f"no {'simulated rooms (Sim0, Sim1 ...), letter M needs them' if sim else part + '.csv'} in {a.data}"
     return pd.concat(out, ignore_index=True)
+
+
+def walks(t):
+    """Recordings that belong together, as numbers 0, 1, 2 ...: a walk of the robot (Berkeley), or 20 recordings in a row in the same room (Paris)"""
+    walk = pd.to_numeric(t["time"], errors="coerce").fillna(0) // 1e6 if "time" in t else pd.Series(0, t.index)
+    if walk.nunique() <= 5:
+        walk = t["place"] + (t.groupby("place").cumcount() // 20).astype(str)
+    return pd.factorize(walk)[0]
 
 
 def lined_up(rows, form):
@@ -172,24 +181,16 @@ def prepare():
         np.save(os.path.join(a.work, "past.npy"), past)
         at = np.split(past != np.arange(len(past))[:, None], np.cumsum([len(t) for t in parts.values()]))
         if a.moved:  # where was the robot 1, 2 and 3 steps (or times --every) earlier, seen from where it is now? Metres to the right and ahead, radians turned to the right since
-            t = pd.read_csv(a.moved)
-            went = {k: v for k, v in zip(zip(t["part"], t["place"], t["time"]), zip(t["ahead"], t["side"], t["turned"], t["fits"]))}
-            moved = np.zeros((len(past), BEFORE, 3), np.float32)
-            for i, (q, place, s) in enumerate(zip(part, rows["place"], step)):
-                x = z = by = 0.0
-                for k in range(1, a.every * BEFORE + 1):
-                    ahead, side, turned, fits = went.get((q, place, s - k + 1), (0, 0, 0, 0))
-                    if fits < 0.4:  # not known: from here on back nothing is remembered
-                        past[i, (k - 1) // a.every:] = i
-                        break
-                    r, f = ahead * math.sin(turned) - side * math.cos(turned), -ahead * math.cos(turned) - side * math.sin(turned)
-                    x, z, by = x + r * math.cos(by) - f * math.sin(by), z + r * math.sin(by) + f * math.cos(by), by + turned
-                    if k % a.every == 0:
-                        moved[i, k // a.every - 1] = x, z, by
+            t, moved = pd.read_csv(a.moved), np.zeros((len(past), BEFORE, 3), np.float32)
+            for q in part.unique():
+                i = np.flatnonzero(part == q)
+                moved[i], known = echo_model.movement(t[t["part"] == q], rows["place"].values[i], step.values[i], BEFORE, a.every)
+                past[i] = np.where(known, past[i], i[:, None])  # not known: from there on back nothing is remembered
             np.save(os.path.join(a.work, "moved.npy"), moved)
             np.save(os.path.join(a.work, "past.npy"), past)
             at = np.split(past != np.arange(len(past))[:, None], np.cumsum([len(t) for t in parts.values()]))
         print("recordings with all three earlier echoes: " + ", ".join(f"{100 * v.all(1).mean():.0f}% {q}" for q, v in zip(parts, at) if q in ("train", "val", "test")), flush=True)
+    np.save(os.path.join(a.work, "walk.npy"), walks(parts["train"]))
     json.dump({q: len(t) for q, t in parts.items()}, open(os.path.join(a.work, "sizes.json"), "w"))
     return parts
 
@@ -245,6 +246,11 @@ def train_one(name):
     X, D = (np.load(os.path.join(a.work, f), mmap_mode="r") for f in ("sound.npy", "depth.npy"))
     n = json.load(open(os.path.join(a.work, "sizes.json")))
     train, val, test, sim, _, two = np.split(np.arange(len(X)), np.cumsum([n["train"], n["val"], n["test"], n.get("sim", 0), n.get("before", 0)]))
+    few = [int(k) for k in on if k in "2489"]
+    if few:  # fewer walks (other ones for every random start), or as few recordings from all walks
+        walk = np.load(os.path.join(a.work, "walk.npy"))
+        train = train[(np.arange(len(train)) if few[0] == 9 else walk) % min(few[0], 8) == int(seed) % min(few[0], 8)]
+        print(f"{len(train)} recordings from {len(np.unique(walk[train]))} walks")
     E = 1 + BEFORE * works("R", on)  # so many echoes are heard
     past = np.load(os.path.join(a.work, "past.npy"), mmap_mode="r") if E > 1 else None
     moved = torch.from_numpy(np.load(os.path.join(a.work, "moved.npy"))) if E > 1 and a.moved else None
@@ -408,10 +414,10 @@ def train_one(name):
         print(f"floor {room_heights[0]:.2f} m below and ceiling {room_heights[1]:.2f} m above the camera in the depth maps, {now[0]:.2f} and {now[1]:.2f} m to the ears after the training")
     out = {"name": name, "val": look(val, truth[:len(val)]), "val_mirror": look(val, truth[:len(val)], True, odds),
            "test": look(test, truth[len(val):]), "test_mirror": look(test, truth[len(val):], True, odds)}
-    if a.load:  # does the network know the rooms of the training better?
+    if a.load or any(k in q.split("_")[0] for q in a.names.split() for k in "2489"):  # does the network know the rooms of the training better?
         heard = train[np.unique(np.linspace(0, len(train) - 1, 1500).round().astype(int))]
         out["heard_mirror"] = look(heard, torch.from_numpy(D[heard, 0].astype(np.float32)), True)
-        curve = [out["heard_mirror"].mean().item()]
+        curve = [out["heard_mirror"].mean().item()] if a.load else curve
     if E > 1:  # the same network with one echo only
         out["val_alone"], out["test_alone"] = look(val, truth[:len(val)], True, alone=True), look(test, truth[len(val):], True, alone=True)
     for n_avg, kept in enumerate(averages):  # not the best moment of the training, but the average of its end: often better in places never seen before
@@ -490,11 +496,7 @@ def main():
                 print(f"  best {k:2d}: val d1 {d1[:n[1]].mean():.3f}, test {d1[n[1]:].mean():.3f}" + (f"   ({' '.join(order[:k])})" if k < 5 else ""), flush=True)
     blocks = {}  # recordings that belong together: a walk of the robot (Berkeley), or 20 recordings in a row in the same room
     for q in ("val", "test"):
-        t = parts[q]
-        walk = pd.to_numeric(t["time"], errors="coerce").fillna(0) // 1e6 if "time" in t and q == "test" else pd.Series(0, t.index)
-        if walk.nunique() <= 5:
-            walk = t["place"] + (t.groupby("place").cumcount() // 20).astype(str)
-        blocks[q] = pd.factorize(walk)[0]
+        blocks[q] = walks(parts[q] if q == "test" else parts[q].drop(columns="time", errors="ignore"))
 
     def redraw(q, y):
         """Means of y (setups, recordings) for 2000 random draws of whole walks."""
@@ -502,6 +504,22 @@ def main():
         pick = np.random.default_rng(0).integers(0, b.max() + 1, (2000, b.max() + 1))
         per, size = np.stack([np.bincount(b, v) for v in y]), np.bincount(b)
         return per[:, pick].sum(2) / size[pick].sum(1)
+    share = {q: next((k for k in "2489" if k in q.split("_")[0]), "1") for q in names}
+    if len(set(share.values())) > 1:
+        walk = walks(parts["train"])
+        print("\nWHAT DO MORE WALKS BRING? (d1 with mirror)\n  walks  recordings  setups   val     test    recordings from their own training")
+        for k in sorted(set(share.values()), key=lambda k: -int(k) % 9):
+            these, own = [q for q in names if share[q] == k], [done[q]["heard_mirror"].mean() for q in names if share[q] == k and "heard_mirror" in done[q]]
+            i = np.flatnonzero((np.arange(len(walk)) if k == "9" else walk) % min(int(k), 8) == 0)
+            print(f"  {len(np.unique(walk[i])):5d}  {len(i):10d}  {len(these):6d}   " + "   ".join(f"{np.mean([done[q][v].mean() for q in these]):.3f}" for v in ("val_mirror", "test_mirror")) + (f"   {np.mean(own):.3f}" if own else ""), flush=True)
+        line = [q for q in names if share[q] != "9"]
+        x = np.array([-math.log2(int(share[q])) for q in line])
+        for q in ("val_mirror", "test_mirror") if len(set(x)) > 1 else ():
+            y = np.stack([done[v][q] for v in line])
+            fit = np.linalg.pinv(np.stack([np.ones(len(x)), x], 1))
+            left = y.mean(1) - np.stack([np.ones(len(x)), x], 1) @ (fit @ y.mean(1))
+            wide = 1.96 * math.sqrt((left ** 2).sum() / max(1, len(x) - 2) * (fit[1] ** 2).sum() + (redraw(q, y).T @ fit[1]).var())
+            print(f"  twice as many walks: {q.split('_')[0]} d1 {100 * fit[1] @ y.mean(1):+.1f} points +-{100 * wide:.1f} (95% interval)", flush=True)
     have = [q for q in names if "val_average0" in done[q]]
     if len(have) > 1:
         print("\nTHE AVERAGE OF THE NETWORK OVER THE END OF THE TRAINING instead of its best moment (all setups, with mirror; +- is a 95% interval)")
