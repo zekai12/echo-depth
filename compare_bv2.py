@@ -27,6 +27,7 @@ Example:
 Data, loader and metrics: Brunetto et al., IROS 2023, https://github.com/AmandineBtto/Batvision-Dataset (CC BY-SA 4.0).
 """
 import argparse
+import functools
 import json
 import os
 import sys
@@ -87,6 +88,7 @@ for m in a.mix:
         print(f"mix {name} left out: it needs finished runs that all have odds, or all have none")
 
 
+@functools.lru_cache
 def truth(csv):
     """Rows and true depth maps in metres, shrunk like the authors do."""
     ds = BatvisionV2Dataset(cfg, csv)
@@ -110,6 +112,14 @@ def hole_free(rows):
 def scores(true, pred):
     """One row per image: rel, rmse, d1, d2, d3, log10, mae."""
     return np.array([compute_errors(t, q) for t, q in zip(true, pred)])
+
+
+def history(r):
+    """The epochs of a run. A model that was only scored here has none: one line with its score on the validation recordings."""
+    if here(r, "history.json"):
+        return json.load(open(os.path.join(r, "history.json")))
+    d1 = scores(truth("val.csv")[1], np.load(os.path.join(r, "val_preds.npy")).astype(np.float32)[:, 0] * MAX_D)[:, D1].mean() if here(r, "val_preds.npy") else np.nan
+    return [dict(epoch=0, val_d1=float(d1), train_loss=np.nan, seconds=np.nan)]
 
 
 def jumps(d):
@@ -203,7 +213,7 @@ print(f"recordings with 0 / 1 / 2 or more earlier echoes within {a.back} s: "
 print("\nTRAINING (val d1 every 10 epochs)")
 for name, runs in groups.items():
     for r in runs:
-        h = json.load(open(os.path.join(r, "history.json")))
+        h = history(r)
         best = max(h, key=lambda e: e["val_d1"])
         print(f"  {os.path.basename(os.path.normpath(r)):14s} {len(h):3d} epochs of {np.median([e['seconds'] for e in h]):3.0f} s, best {best['epoch']:3d}: {best['val_d1']:.3f} | "
               + " ".join(f"{e['val_d1']:.3f}" for e in h if e["epoch"] % 10 == 0) + f" | loss {h[0]['train_loss']:.2f} to {h[-1]['train_loss']:.2f}")
@@ -218,7 +228,7 @@ for name, runs in groups.items():
     t = [pd.read_csv(os.path.join(r, "test_results.csv"), index_col=0) for r in runs]
     tta = pd.DataFrame([x[x.index.str.contains("TTA")].iloc[0] for x in t if x.index.str.contains("TTA").any()])
     avg = [x[x.index.str.contains("odds, average")]["rmse"].iloc[0] for x in t if x.index.str.contains("odds, average").any()]
-    val = [max(e["val_d1"] for e in json.load(open(os.path.join(r, "history.json")))) for r in runs]
+    val = [max(e["val_d1"] for e in history(r)) for r in runs]
     s = single[name].mean(1)
     val_d1[name], mirror_d1[name] = np.mean(val), tta.d1.mean() if len(tta) else np.nan
     print(f"  {name:10s} {len(runs):3d}    {np.mean(val):.3f}  | {s[:, D1].mean():.3f}    {'(' + ' '.join(f'{v:.3f}' for v in s[:, D1]) + ')':20s}  "

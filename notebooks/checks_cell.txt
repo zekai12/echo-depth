@@ -1,26 +1,35 @@
-get = r'''"""Get the Paris data (BatVision V2, 6 GB) from whichever official address delivers it first.
+get = r'''"""Get the Paris data (BatVision V2, 6 GB) from whichever official address answers first.
 
 1. The authors' own server in Paris: one zip file per room.
-2. Their copy in the French national research archive, doi.org/10.57745/HYLZNL: 5 files, 168.5 GB, together with the big
-   Berkeley data. They are read as a stream and only the Paris rooms are kept, so nothing big is stored.
+2. Their copy in the French national research archive, doi.org/10.57745/HYLZNL: 5 files of .tar.gz, 168.5 GB, together with the big
+   Berkeley data. This script looks into them at 160 places, finds the part with the Paris rooms and downloads only that part.
 
-A connection that breaks is opened again at the same byte. If an address refuses programs, this script says so and leaves it alone.
+Servers that are down are asked again every 2 minutes. A connection that breaks is opened again at the same byte. If an address
+refuses programs, this script says so and leaves it alone.
 Data: BatVision, Brunetto et al., IROS 2023, licence CC BY-SA 4.0.
 
   python get_bv2.py /tmp/bv2 /kaggle/working/bv2_zips     # folder for the files, folder for one zip of them
 """
-import csv, glob, http.client, os, queue, re, shutil, subprocess, sys, tarfile, threading, time, urllib.error, urllib.request, zipfile, zlib
+import csv, glob, http.client, itertools, os, queue, re, shutil, subprocess, sys, tarfile, threading, time, urllib.error, urllib.request, zipfile, zlib
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
 
 OUT, SAVE = sys.argv[1], sys.argv[2]
-HOURS = 9  # give up after this time
+HOURS = 10.5  # give up after this time
 PARIS = "https://cloud.minesparis.psl.eu/index.php/s/qurl3oySgTmT85M/download?path=%2FBatvisionV2&files="
 ARCHIVE = "https://entrepot.recherche.data.gouv.fr/api/access/datafile/"
-FILES = {4: (627791, 20882628724), 0: (627779, 36858622568), 3: (627790, 36560507311), 2: (627782, 37196220168), 1: (627781, 37038443764)}
+FILES = {0: (627779, 36858622568), 1: (627781, 37038443764), 2: (627782, 37196220168), 3: (627790, 36560507311), 4: (627791, 20882628724)}
 ROOMS = ["Attic", "Salle_Chevalier", "Salle_des_Colonnes", "3rd_Floor_Luxembourg", "Outdoor_Cobblestone_Path", "2ndFloorLuxembourg", "V119_Cake_Corridors"]
 RECORDINGS = 3120
 START, STOP, LOCK = time.time(), threading.Event(), threading.Lock()
 state = {}  # what each download is doing, for the log
 CUT = {}  # Paris files that were cut in two at the end of an archive file
+BEGAN = {}  # the first file that every reader found
+
+
+class NotNow(Exception):
+    """The server is down or in maintenance."""
 
 
 def say(text):
@@ -78,29 +87,32 @@ def paris(root):
 
 
 class Web:
-    """A big file on the web, read from the start to the end. A broken connection is opened again at the same byte."""
+    """One of the big files on the web, read from a given byte on. A broken connection is opened again at the same byte."""
 
-    def __init__(self, part):
+    def __init__(self, part, start=0):
         (number, self.size), self.part = FILES[part], part
-        self.url, self.pos, self.answer, self.breaks = ARCHIVE + str(number), 0, None, 0
+        self.url, self.start, self.pos, self.answer, self.breaks = ARCHIVE + str(number), start, start, None, 0
 
     def connect(self):
         q = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-"} if self.pos else {})
-        self.answer = urllib.request.urlopen(q, timeout=90)
+        try:
+            self.answer = urllib.request.urlopen(q, timeout=90)
+        except urllib.error.HTTPError as e:
+            page = re.sub(r"<(script|style).*?</\1>|<[^>]*>|\s+", " ", e.read(20000).decode(errors="replace"), flags=re.S)
+            text = f"HTTP {e.code} {e.reason}: " + re.sub(r"\s+", " ", page).strip()[:200]
+            raise (PermissionError if e.code in (401, 403, 404) else NotNow)(text)
         kind = self.answer.headers.get("Content-Type", "")
         if "html" in kind:
             raise PermissionError(f"HTTP {self.answer.status}, a web page instead of the file: " + re.sub(r"\s+", " ", self.answer.read(3000).decode(errors="replace"))[:300])
-        if self.pos and self.answer.status != 206:  # the server starts from the beginning again
-            left = self.pos
-            while left:
-                left -= len(self.answer.read(min(left, 1 << 22))) or left
+        if self.pos and self.answer.status != 206:
+            raise PermissionError("this server only sends whole files")
 
     def pieces(self):
         while self.pos < self.size and not STOP.is_set():
             try:
                 if self.answer is None:
                     self.connect()
-                piece = self.answer.read(1 << 20)
+                piece = self.answer.read(1 << 18)
                 if not piece:
                     raise ConnectionError("connection closed early")
                 self.pos += len(piece)
@@ -108,144 +120,233 @@ class Web:
                 yield piece
             except PermissionError:
                 raise
-            except urllib.error.HTTPError as e:
-                if e.code in (401, 403, 404):
-                    raise PermissionError(f"HTTP {e.code} {e.reason}: " + re.sub(r"\s+", " ", e.read(3000).decode(errors="replace"))[:300])
-                self.again(f"HTTP {e.code} {e.reason}")
-            except (OSError, http.client.HTTPException) as e:  # time-outs and broken connections
-                self.again(repr(e)[:150])
+            except (OSError, http.client.HTTPException, NotNow) as e:  # time-outs and broken connections
+                self.answer, self.breaks = None, self.breaks + 1
+                if self.breaks == 5:
+                    raise NotNow(f"no answer 5 times in a row, last: {str(e)[:250]}")
+                STOP.wait(5 * self.breaks)
 
-    def again(self, why):
-        self.answer, self.breaks = None, self.breaks + 1
-        if self.breaks == 1 or self.breaks % 10 == 0:
-            say(f"archive file {self.part}: {why} at {self.pos / 1e9:.2f} GB, going on from there")
-        if self.breaks > 60:
-            raise ConnectionError(f"no answer 60 times in a row, last: {why}")
-        STOP.wait(min(5 * self.breaks, 60))
+
+# Unpacking a .gz file from the middle on. It consists of blocks that start at any bit, and every block can point back to the 32 kB
+# before it. So: try all bits where a block could start, and unpack twice, with two different guesses for the 32 kB nobody knows.
+# What is equal in both is right. After 32 kB of that nothing unknown is left, and everything from there on is exact.
+ONE = bytes(range(256)) * 128
+TWO = bytes(255 - b for b in ONE)
+
+
+def starts(data):
+    """Bits where a block may start. Nearly all of them are wrong, unpacking shows which are right."""
+    bits = np.unpackbits(np.frombuffer(data, np.uint8), bitorder="little")
+    number = lambda at, n: sum(bits[at + i].astype(np.int32) << i for i in range(n))
+    p = np.flatnonzero((bits[:-83] == 0) & (bits[1:-82] == 0) & (bits[2:-81] == 1))  # a block with a code of its own
+    p = p[(number(p + 3, 5) < 30) & (number(p + 8, 5) < 30)]
+    count, room = number(p + 13, 4) + 4, 0
+    for j in range(19):
+        length = number(p + 17 + 3 * j, 3)
+        room = room + np.where((j < count) & (length > 0), 128 >> length, 0)
+    x = np.frombuffer(data, np.uint8).astype(np.int32)
+    two = x[:-1] + 256 * x[1:]
+    q = np.flatnonzero((two[1:-2] ^ two[3:]) == 0xFFFF) + 1  # a block that is not compressed: its length and the inverse of it
+    return sorted([(int(b), False) for b in p[room == 128]] + [(int(b) * 8, True) for b in q[x[q - 1] < 32]])
+
+
+def begin(data, bit, stored):
+    """The compressed bytes from this bit on. Unpacking can only start at a full byte, so empty blocks fill up the first one."""
+    byte, n = divmod(bit, 8)
+    if stored:
+        return b"\0" + data[byte:]
+    blocks = [(0, 1), (1, 2), (0, 7)] * ((n if n % 2 == 0 else (n - 5) % 8) // 2)  # empty blocks of 10 bits, and one of 93 for odd numbers
+    if n % 2:
+        blocks += [(0, 1), (2, 2), (0, 5), (0, 5), (15, 4)] + [(int(i in (2, 17)), 3) for i in range(19)] + [(1, 1), (127, 7), (1, 1), (107, 7), (0, 3)]
+    number = length = 0
+    for value, size in blocks:
+        number |= value << length
+        length += size
+    return (number | data[byte] >> n << length).to_bytes((length + 8 - n) // 8, "little") + data[byte + 1:]
+
+
+def from_middle(pieces):
+    """Unpacked bytes from somewhere in the middle of a .gz file on. pieces: the bytes of the file from there on."""
+    data, size, tried = b"", 1 << 18, 0
+    while size <= 1 << 22:
+        while len(data) < 2 * size and (piece := next(pieces, None)):
+            data += piece
+        for bit, stored in starts(data[:size]) if len(data) > 1000 else []:
+            if bit < tried:
+                continue
+            tried = bit + 1
+            both = [zlib.decompressobj(-15, zdict=w) for w in (ONE, TWO)]
+            try:
+                both[0].copy().decompress(begin(data[:bit // 8 + 1000], bit, stored))  # most wrong ones end here
+                out = [d.decompress(begin(data, bit, stored)) for d in both]
+            except zlib.error:
+                continue
+            if len(out[0]) < 100000:
+                continue
+            while True:
+                wrong = np.flatnonzero(np.frombuffer(out[0], np.uint8) != np.frombuffer(out[1], np.uint8))
+                known = out[0][wrong[-1] + 1 if len(wrong) else 0:]
+                if len(known) >= 32768 or both[0].eof or not (piece := next(pieces, None)):
+                    break
+                out = [o[-65536:] + d.decompress(piece) for o, d in zip(out, both)]
+            yield known
+            yield from from_start(itertools.chain([both[0].unused_data], pieces), both[0])
+            return
+        size *= 2
+
+
+def from_start(pieces, d=None):
+    """Unpacked bytes of a .gz file, which can consist of several files in a row."""
+    skip = 8 if d else 0  # begun in the middle: the checksum at the end can't be tested and is left out
+    d = d or zlib.decompressobj(31)
+    for piece in pieces:
+        while piece:
+            if d.eof and skip:
+                piece, skip = piece[skip:], skip - min(skip, len(piece))
+                continue
+            if d.eof:
+                if piece[0] != 0x1F:  # not another .gz file, only filling
+                    return
+                d = zlib.decompressobj(31)
+            yield d.decompress(piece)
+            piece = d.unused_data
+
+
+def headers(data):
+    """The tar headers in a piece of an unpacked tar file: (position, header)."""
+    at = data.find(b"ustar")
+    while at >= 0:
+        if at >= 257:
+            try:
+                yield at - 257, tarfile.TarInfo.frombuf(data[at - 257:at + 255], "utf-8", "replace")
+            except tarfile.HeaderError:
+                pass
+        at = data.find(b"ustar", at + 1)
+
+
+def in_paris(name):
+    steps = name.split("/")
+    return next((i for i, s in enumerate(steps) if s in ROOMS), None) if not steps[-1].startswith("._") and "GNUFileParts" not in name else None
+
+
+def look(part, at):
+    """The name of the first file after this place in an archive file. The first 8 MB of every archive file are kept, see join."""
+    web, data = Web(part, at), b""
+    for piece in (from_middle if at else from_start)(web.pieces()):
+        data += piece
+        name = next((h.name for _, h in headers(data) if h.isfile()), None)
+        if name and (at or len(data) > 8 << 20) or web.pos - at > 24 << 20:
+            break
+    if not at:
+        open(f"{OUT}/first{part}", "wb").write(data[:8 << 20])
+    return name
+
+
+def search(n):
+    """Which part of the archive files holds the Paris rooms? Looks at n places in each. Returns (archive file, start, a place near the end)."""
+    places = [(part, size * i // n) for part, (_, size) in FILES.items() for i in range(n)]
+    pool = ThreadPoolExecutor(4)
+    try:
+        names = dict(zip(places, pool.map(lambda p: look(*p) or "?", places)))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    found = []
+    for part, (_, size) in FILES.items():
+        at = [p for q, p in places if q == part]
+        yes = [in_paris(names[part, p]) is not None for p in at]
+        folders = list(dict.fromkeys("/".join(names[part, p].split("/")[:-1][:3]) for p in at))
+        say(f"archive file {part}: {sum(yes)} of {n} places are in the Paris rooms. Folders seen: {', '.join(folders)[:300]}")
+        if any(yes):
+            first, last = yes.index(True), n - 1 - yes[::-1].index(True)
+            low, high = at[first - 1] if first else 0, at[first]
+            while high - low > 40 << 20:  # find the beginning more exactly
+                middle = (low + high) // 2
+                low, high = (low, middle) if in_paris(look(part, middle) or "?") is not None else (middle, high)
+            found.append((part, low, at[last]))
+    return found
 
 
 class Unpacked:
-    """The unpacked bytes of a .gz stream, for tarfile. Downloading runs in its own thread, a few MB ahead."""
+    """An archive file from one place on, as tarfile wants to read it. Downloading runs in its own thread, a few MB ahead."""
 
     def __init__(self, web):
-        self.web, self.q, self.rest, self.error = web, queue.Queue(64), b"", None
+        self.web, self.q, self.rest, self.error = web, queue.Queue(256), None, None
         threading.Thread(target=self.load, daemon=True).start()
-
-    def put(self, x):
-        while not STOP.is_set():
-            try:
-                return self.q.put(x, timeout=1)
-            except queue.Full:
-                pass
 
     def load(self):
         try:
             for piece in self.web.pieces():
-                self.put(piece)
+                self.q.put(piece)
         except Exception as e:
             self.error = e
-        self.put(None)
+        self.q.put(None)
 
-    def chunks(self):
-        d = zlib.decompressobj(31)
-        while True:
-            try:
-                piece = self.q.get(timeout=1)
-            except queue.Empty:
-                if STOP.is_set():
-                    return
-                continue
-            if piece is None:
-                if self.error:
-                    raise self.error
-                return
-            while piece:
-                yield d.decompress(piece)
-                piece = d.unused_data
-                if d.eof:
-                    d = zlib.decompressobj(31)
-
-    def first(self):
-        """Put the first 8 MB aside: a file cut in two at the end of the previous archive file goes on here."""
-        parts = []
-        while sum(map(len, parts)) < 8 << 20 and (c := next(self.it, None)) is not None:
-            parts.append(c)
-        with open(f"{OUT}/first{self.web.part}.part", "wb") as f:
-            f.write(b"".join(parts)[:8 << 20])
-        os.rename(f"{OUT}/first{self.web.part}.part", f"{OUT}/first{self.web.part}")
-        data = b"".join(parts)
-        header = data.find(b"ustar")  # every header should start at a multiple of 512 bytes
-        return data[(header - 257) % 512:] if header >= 0 else data
+    def pieces(self):
+        while (piece := self.q.get()) is not None:
+            yield piece
+        if self.error:
+            raise self.error
 
     def read(self, n):
-        if not hasattr(self, "it"):
-            self.it = self.chunks()
-            self.rest = self.first()
+        if self.rest is None:  # begin at the first header
+            self.unpacked, data, h = (from_middle if self.web.start else from_start)(self.pieces()), b"", None
+            while h is None and (piece := next(self.unpacked, None)) is not None:
+                data = data[-1 << 20:] + piece if self.web.start else data + piece
+                h = next(headers(data), None)
+            self.rest = data[h[0] % 512 if not self.web.start else h[0]:] if h else b""
         parts, have = [self.rest], len(self.rest)
-        while have < n:
-            c = next(self.it, None)
-            if c is None:
-                break
-            parts.append(c)
-            have += len(c)
+        while have < n and (piece := next(self.unpacked, None)) is not None:
+            parts.append(piece)
+            have += len(piece)
         data = b"".join(parts)
         self.rest = data[n:]
         return data[:n]
 
 
-def pick(part, root):
-    """Go through one archive file and keep the files of the Paris rooms."""
-    web = Web(part)
-    info = state[f"archive file {part}"] = {"web": web, "all": 0, "kept": 0, "since": 0, "last": "", "end": False}
+def pick(part, start, last, after, root):
+    """Read an archive file from one place on and keep the files of the Paris rooms. Stops where the next reader (after) began."""
+    web = Web(part, start)
+    info = state[part, start] = {"web": web, "kept": 0, "since": 0, "now": ""}
     tar = tarfile.open(fileobj=Unpacked(web), mode="r|", bufsize=1 << 20, ignore_zeros=True)
+    to = None
     while not STOP.is_set():
         tar.members = []  # tarfile keeps a list of everything it has seen
         try:
             to, m = None, tar.next()
             if m is None:
                 break
-            info["all"] += 1
-            info["since"] += 1
-            info["last"] = m.name
-            steps = m.name.split("/")
-            at = next((i for i, s in enumerate(steps) if s in ROOMS), None)
-            packed = re.search(r"v2[^/]*\.(zip|tar|tgz|tar\.gz)$", m.name, re.I)
-            if not m.isfile() or ".." in steps or steps[-1].startswith("._") or "GNUFileParts" in m.name or (at is None and not packed):
+            BEGAN.setdefault((part, start), m.name)
+            info["now"], info["since"] = m.name, info["since"] + 1
+            if after and m.name == BEGAN.get((part, after)) or not after and web.pos > last and info["since"] > 300:
+                break
+            at = in_paris(m.name)
+            if at is None or not m.isfile() or ".." in m.name.split("/"):
                 continue
-            to = os.path.join(root, *steps[at:]) if at is not None else os.path.join(OUT, "packed", steps[-1])
+            to = os.path.join(root, *m.name.split("/")[at:])
             os.makedirs(os.path.dirname(to), exist_ok=True)
+            half = f"{to}.part{part}.{start}"
             tar.fileobj.seek(m.offset_data)
-            with open(f"{to}.part{part}", "wb") as f:
+            with open(half, "wb") as f:
                 while f.tell() < m.size and (b := tar.fileobj.read(min(m.size - f.tell(), 1 << 20))):
                     f.write(b)
-            if os.path.getsize(f"{to}.part{part}") != m.size:
+            if os.path.getsize(half) != m.size:
                 raise tarfile.ReadError("unexpected end of data")
-            os.replace(f"{to}.part{part}", to)
-            info["kept"] += 1
-            info["since"] = 0
-            if packed and at is None:
-                say(f"archive file {part}: found {m.name}, {m.size / 1e9:.1f} GB, unpacking it")
-                shutil.unpack_archive(to, os.path.join(OUT, "unpacked"))
-                for room in ROOMS:
-                    for d in glob.glob(os.path.join(OUT, "unpacked", "**", room), recursive=True):
-                        shutil.copytree(d, os.path.join(root, room), dirs_exist_ok=True)
-        except tarfile.ReadError as e:  # a file cut in two at the end of this archive file
+            os.replace(half, to)
+            info["kept"], info["since"] = info["kept"] + 1, 0
+        except tarfile.ReadError:  # a file cut in two at the end of this archive file
             if web.pos < web.size:
                 raise
-            say(f"archive file {part}: its last entry ({info['last']}) goes on in the next archive file")
-            if to and os.path.exists(f"{to}.part{part}"):
-                CUT[part] = to, m.size
+            if to and os.path.exists(half):
+                CUT[part] = to, half, m.size
             break
-    info["end"] = True
+    say(f"archive file {part}: {(web.pos - start) / 1e9:.2f} GB read, {info['kept']} files of the Paris rooms kept")
+    del state[part, start]
 
 
 def join():
     """Put a recording together again that was cut in two at the border between two archive files."""
-    for part, (to, size) in list(CUT.items()):
-        first, half = f"{OUT}/first{part + 1}", f"{to}.part{part}"
-        if not os.path.exists(first):
-            continue
-        need, data = size - os.path.getsize(half), open(first, "rb").read()
+    for part, (to, half, size) in list(CUT.items()):
+        need, data = size - os.path.getsize(half), open(f"{OUT}/first{part + 1}", "rb").read()
         try:  # headers of tar itself before the rest of the file
             while True:
                 h = tarfile.TarInfo.frombuf(data[:512], "utf-8", "replace")
@@ -261,77 +362,79 @@ def join():
         say(f"put together again: {to}")
 
 
-def archive(todo, root):
+def archive(root):
+    """The research archive, asked again every 2 minutes until it answers."""
+    n = 0
     while not STOP.is_set():
+        n += 1
         try:
-            part = todo.get_nowait()
-        except queue.Empty:
-            return
-        try:
-            pick(part, root)
-            i = state[f"archive file {part}"]
-            if not STOP.is_set():
-                say(f"archive file {part}: read to the end, {i['all']} files inside, {i['kept']} of them from the Paris rooms")
-        except Exception as e:
-            if STOP.is_set():
-                return
-            del state[f"archive file {part}"]
-            say(f"archive file {part}: STOPPED, {type(e).__name__}: {e}")
-            if isinstance(e, PermissionError):
-                return
+            look(4, 0)
+            state["research archive"] = "it answers, looking for the Paris rooms"
+            say("research archive: " + state["research archive"])
+            found = search(32) or search(128)
+            if not found:
+                raise LookupError("the Paris rooms are not in there, or under other names")
+            jobs = []
+            for part, start, last in found:
+                k = 3 if last - start > 300e6 else 1  # three readers at the same time
+                at = [start + (last - start) * i // k for i in range(k)]
+                jobs += [(part, a, last, b, root) for a, b in zip(at, at[1:] + [None])]
+            say(f"reading about {sum(last - start for _, start, last in found) / 1e9:.1f} GB in {len(jobs)} pieces")
+            state["research archive"] = "delivering"
+            with ThreadPoolExecutor(3) as pool:
+                list(pool.map(lambda j: pick(*j), jobs))
+            join()
+            state["research archive"] = "done, %d recordings in the tables, %d files and %d photos missing" % check(root)
+            return say("research archive: " + state["research archive"])
+        except NotNow as e:
+            state["research archive"] = f"asked {n} times, last answer: {e}"
+        except Exception as e:  # it refuses programs, or something this script doesn't know
+            state["research archive"] = f"STOPPED, {type(e).__name__}: {e}"
+            return say("research archive: " + state["research archive"])
+        STOP.wait(120)
 
 
 def report():
     for name, s in list(state.items()):
         if isinstance(s, str):
             say(f"  {name}: {s}")
-        elif not s["end"]:
+        else:
             w = s["web"]
-            speed, s["t"], s["p"] = (w.pos - s.get("p", 0)) / 1e6 / max(time.time() - s.get("t", START), 1), time.time(), w.pos
-            say(f"  {name}: {w.pos / 1e9:.1f} of {w.size / 1e9:.1f} GB read, {speed:.0f} MB/s, now at {s['last'][-70:]}, {s['kept']} Paris files kept")
+            speed, s["time"], s["pos"] = (w.pos - s.get("pos", w.start)) / 1e6 / max(time.time() - s.get("time", START), 1), time.time(), w.pos
+            say(f"  archive file {name[0]}: {(w.pos - w.start) / 1e9:.2f} GB read, {speed:.1f} MB/s, now at {s['now'][-70:]}, {s['kept']} files kept")
 
 
-for d in (OUT, SAVE):
-    os.makedirs(d, exist_ok=True)
 A, B, final = OUT + "/from_paris", OUT + "/from_archive", OUT + "/BatvisionV2"
-for d in (A, B):
+for d in (A, B, SAVE):
     os.makedirs(d, exist_ok=True)
-todo = queue.Queue()
-for part in FILES:
-    todo.put(part)
-workers = [threading.Thread(target=paris, args=(A,), daemon=True)] + [threading.Thread(target=archive, args=(todo, B), daemon=True) for _ in range(2)]
+workers = [threading.Thread(target=paris, args=(A,), daemon=True), threading.Thread(target=archive, args=(B,), daemon=True)]
 for w in workers:
     w.start()
-said, won = time.time() - 90, None
-while won is None and time.time() - START < HOURS * 3600:
-    time.sleep(2)
+said, won, alive = time.time() - 90, None, True
+while won is None and alive and time.time() - START < 3600 * (HOURS + (os.listdir(A) + os.listdir(B) != [])):  # an hour more if data is coming
+    time.sleep(3)
     if time.time() - said > (120 if time.time() - START < 900 else 600):
         said = time.time()
         report()
-    join()
+    alive = any(w.is_alive() for w in workers)
     for name, root in (("the Paris server", A), ("the research archive", B)):
-        rows, missing, photos = check(root) if os.path.isdir(os.path.join(root, ROOMS[0])) else (0, 1, 0)
-        # wait until the open archive files have moved on from the Paris rooms, and for missing photos until everything is read
-        busy = root == B and any(isinstance(s, dict) and s["kept"] and not s["end"] and s["since"] < 200 for s in list(state.values()))
-        if rows == RECORDINGS and not missing and not busy and (not photos or not any(w.is_alive() for w in workers[1:])):
+        rows, missing, photos = check(root) if os.listdir(root) else (0, 1, 0)
+        if rows == RECORDINGS and not missing and (not photos or root == A or not workers[1].is_alive()):
             won = name, root
             break
-    if won is None and not any(w.is_alive() for w in workers):
-        break
-    if won is None:
-        time.sleep(3)
 STOP.set()
 if won is None:
-    rows, missing, _ = check(B)
     report()
-    sys.exit(f"STOPPED: no address delivered the data. From the archive: {rows} of {RECORDINGS} recordings in the tables, {missing} files missing")
+    sys.exit("STOPPED: no address delivered the data")
 say(f"the data came from {won[0]}, {(time.time() - START) / 60:.0f} minutes")
 shutil.rmtree(final, ignore_errors=True)
 os.rename(won[1], final)
+for f in glob.glob(final + "/**/*.part*", recursive=True):  # halves of files that were loaded twice
+    os.remove(f)
 target = os.path.join(SAVE, "BatvisionV2.zip")
 with zipfile.ZipFile(target + ".part", "w", zipfile.ZIP_STORED) as z:
     for f in sorted(glob.glob(final + "/**/*", recursive=True)):
-        if os.path.isfile(f) and not re.search(r"\.part\d$", f):
+        if os.path.isfile(f):
             z.write(f, os.path.relpath(f, OUT))
 with zipfile.ZipFile(target + ".part") as z:
     bad = z.testzip()
@@ -354,7 +457,13 @@ O="--authors_code Batvision-Dataset/UNetSoundOnly --data $D"
 python -W ignore echo-depth/gallery_bv2.py $O --out /kaggle/working/compare \
   --name "old model" --runs $L/baseline_s0 $L/mirror_s0 $L/logloss_s0 $S/baseline_s1 $S/baseline_s2 $S/mirror_s1 $S/mirror_s2 $S/logloss_s1 $S/logloss_s2 \
   --new_name "new model" --new_runs $Q/aug_s0 $Q/aug_s1 $Q/aug_s2 --expect_d1 0.505 0.536 || echo "PICTURES FAILED"
-echo "PICTURES DONE, now the sound"
+echo "PICTURES DONE, now the new model with flat walls (nothing is trained, about 10 minutes)"
+N="$Q/aug_s0 $Q/aug_s1 $Q/aug_s2"
+python -W ignore echo-depth/flat_walls.py $O --runs $N --odds odds --out /kaggle/working/flat || echo "FLAT WALLS FAILED"
+if [ -f /kaggle/working/flat/test_preds.npy ]; then
+  python -W ignore echo-depth/gallery_bv2.py $O --out /kaggle/working/flat_pictures --name "new model" --runs $N --new_name "with flat walls" --new_runs /kaggle/working/flat || echo "PICTURES FAILED"
+fi
+echo "FLAT WALLS DONE, now the sound"
 mkdir -p /kaggle/working/listen
 python -W ignore echo-depth/listen_bv2.py $O --out /kaggle/working/listen || echo "SOUND CHECK FAILED"
 echo "ALL DONE"
@@ -364,6 +473,6 @@ open("/tmp/run.sh", "w").write(run)
 !bash /tmp/run.sh 2>&1
 import os
 from IPython.display import Image, display
-for name in ("compare/compare_3d.gif", "compare/compare_3d.png", "compare/compare.png", "listen/listen.png"):
+for name in ("compare/compare_3d.gif", "compare/compare_3d.png", "compare/compare.png", "flat_pictures/compare_3d.gif", "flat_pictures/compare_3d.png", "flat_pictures/compare.png", "listen/listen.png"):
     if os.path.exists("/kaggle/working/" + name):
         display(Image("/kaggle/working/" + name))

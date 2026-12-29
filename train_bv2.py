@@ -44,7 +44,12 @@ What this script adds:
   * --whole N: the layer also hears how the recording sounds as a whole, in N numbers: a corridor sounds unlike an office
   * --average_room: the first guess of the layer is the average training room, and the sound corrects it
   * --drop P: training leaves out this share of the numbers per place at random, so the layer can't rely on any single one of them
-  * --before_after, --bands 32, --picture, --deeper 2, --find_ears, --edges: more ideas for the layer, see Beam and Edges in echo_model.py
+  * --before_after, --bands 32, --picture, --deeper 2, --find_ears, --edges, --all_moments, --along_ray, --smooth 5, --corners: more ideas
+    for the layer, see Beam and Edges in echo_model.py
+  * --decay D: pull the weights of the layer towards zero, so that it does not learn single rooms by heart
+  * --against_average: every pitch and moment of the sound pictures is compared with its average over the training recordings, so what is
+    always there (loudspeaker, robot, floor next to it) goes away. Radar machines call this removing the static clutter
+  * --one_ear P: training augmentation, one ear hears nothing in this share of the recordings
   * --faster: normally the layer forgets its steps in between and works them out again for the gradients, to save memory. This keeps them
   * --colour DB: training augmentation, other walls swallow other pitches. The loudness changes along a smooth random curve over the
     pitches, by about so many dB, the same for both ears
@@ -54,6 +59,9 @@ What this script adds:
   * batches are reshuffled every epoch. Runs before 2026-12-22 reused the same batches in every epoch by mistake;
     --fixed_batches repeats that
   * --ema D: score and keep an exponential moving average of the weights (decay D per step), smoother than any one epoch
+  * --average D: at the end also try the average of the weights over the end of the training (step t counts t ** D times). If it is
+    better than the best epoch on the validation recordings, it is the one that is saved. Averages often hold up better in new places
+    (Cha et al., SWAD, NeurIPS 2021)
   * --cosine: learning rate falls along a cosine curve to 1% of --lr by the last epoch. --cosine_time: by the end of --max_minutes
   * --arch NAME: replace the authors' U-Net by a U-Net with an ImageNet-pretrained encoder
     (segmentation_models_pytorch, e.g. resnet34); same sigmoid output on depth / max depth
@@ -140,6 +148,14 @@ p.add_argument("--whole", type=int, default=0, help="with --beam: how many numbe
 p.add_argument("--average_room", action="store_true", help="with --beam: the layer starts from the odds of the average training room, the sound corrects them")
 p.add_argument("--drop", type=float, default=0.0, help="with --beam: share of the numbers per place that training leaves out at random, e.g. 0.1 (0 = off)")
 p.add_argument("--before_after", action="store_true", help="with --beam: every moment of the sound also hears what comes before and after it")
+p.add_argument("--gaps", default="1,3,9,27", help="with --before_after: how far apart the moments are that each step listens to, in columns. 1,3,9,27 together reach 80 of the 256 columns to both sides")
+p.add_argument("--all_moments", action="store_true", help="with --beam: every moment of the sound can listen to all others and picks the ones that matter")
+p.add_argument("--along_ray", action="store_true", help="with --beam: the distances of one tile compare notes, e.g. a wall that echoes hides what is behind it")
+p.add_argument("--corners", action="store_true", help="with --walls: a wall meets the floor and the ceiling, and that corner sends the sound straight back, too. How high the room is comes from the training maps")
+p.add_argument("--smooth", type=int, default=0, help="with --beam: directions that are next to each other sound alike. Learn so many x so many directions, e.g. 5, and blend the ones in between (0 = all 16 x 16 on their own)")
+p.add_argument("--decay", type=float, default=0.0, help="with --beam: pull the weights of the layer towards zero so strongly, e.g. 0.3 (0 = 0.01, as usual)")
+p.add_argument("--against_average", action="store_true", help="every pitch and moment against its average over the training recordings: what is always there (loudspeaker, robot) goes away (with --line_up, --views or --delay)")
+p.add_argument("--one_ear", type=float, default=0.0, help="training: switch one ear off in this share of the recordings, e.g. 0.2 (0 = off; with --line_up, --views or --delay)")
 p.add_argument("--bands", type=int, default=16, help="with --beam: how many bands of pitches the layer keeps apart, e.g. 32")
 p.add_argument("--picture", action="store_true", help="with --beam: every distance also hears what the whole picture says about it")
 p.add_argument("--deeper", type=int, default=0, help="with --beam: so many more looks at the neighbouring tiles and distances, e.g. 2")
@@ -156,6 +172,7 @@ p.add_argument("--share", default="", help="folder for the processed data, one p
 p.add_argument("--epoch_size", type=int, default=0, help="recordings per epoch, a new random choice every time (0 = all): large training sets are then checked on validation more often")
 p.add_argument("--fixed_batches", action="store_true", help="reuse the same batches every epoch, as all runs before 2026-12-22 did")
 p.add_argument("--ema", type=float, default=0.0, help="decay per step of an exponential moving average of the weights (0 = off), used for validation, best.pt and test")
+p.add_argument("--average", type=float, default=0.0, help="also try the average of the weights over the end of the training: 2 = about its last fifth, 7 = its last tenth (0 = off)")
 p.add_argument("--cosine", action="store_true", help="cosine learning rate decay to 1%% of --lr at the last epoch")
 p.add_argument("--cosine_time", action="store_true", help="the same over --max_minutes instead of --epochs, step by step: every run takes the time it was given, however fast the machine is")
 p.add_argument("--arch", default="authors", help="authors = authors' unet_256; beam = only the --beam layer, no U-Net; otherwise an encoder name for segmentation_models_pytorch, e.g. resnet34")
@@ -205,6 +222,8 @@ import echo_model  # noqa: E402
 MAX_D = a.max_depth or (12.0 if a.dataset == "bv1" else 30.0)
 assert not (a.dataset == "bv1" and (a.holdout or a.shuffle_audio)), "--holdout and --shuffle_audio are for bv2 only"
 new_sound = a.line_up or a.views != "30" or a.delay > 0 or a.log or a.gain > 0 or a.root or a.beam  # the input pictures of sound.py
+assert not (a.against_average or a.one_ear) or new_sound, "--against_average and --one_ear need the pictures of sound.py"
+assert not (a.against_average and (a.stretch or a.log)), "--against_average does not go with --stretch or --log"
 assert not a.colour or (new_sound and not a.log), "--colour needs the pictures of sound.py, with loudness that is not logarithmic"
 assert a.beam or not a.walls, "--walls needs --beam"
 if new_sound:
@@ -474,6 +493,12 @@ KINDS = [slice(2 * k, 2 * k + 2) for k in range(len(VIEWS))] + ([slice(2 * len(V
 def learn_scale(x):
     """Mean and sd of every kind of picture, and where in the pictures the direct sound and every metre of distance are."""
     SOUND["norm"] = [(float(q.mean()), float(q.std())) for q in (x[:, k].float() for k in KINDS)]
+    if a.against_average:  # mean and sd of every single place in the pictures, over the recordings and their mirror images
+        SOUND["place"] = []
+        for n, k in enumerate(KINDS):
+            q = x[:, k].float()
+            both = [(v + v.flip(-2 if n == len(VIEWS) else 0)) / 2 for v in (q.mean(0), q.square().mean(0))]
+            SOUND["place"].append((both[0], (both[1] - both[0] ** 2 + 0.01 * SOUND["norm"][n][1] ** 2).sqrt()))
     ranges = [m for m in VIEWS for _ in "LR"] + [a.delay] * (a.delay > 0)  # of every channel, in metres
     per_sample = [256 / (int(2 * m / 340 * 44100) + (0 if m >= MAX_D else START)) for m in ranges]
     SOUND["t0"] = [START * w - 0.5 for w in per_sample]  # column where the direct sound starts
@@ -483,6 +508,9 @@ def learn_scale(x):
 def to_scale(part, n):
     """One kind of picture (number n) on the scale the network expects."""
     mean, sd = SOUND["norm"][n]
+    if a.against_average:
+        mean, sd = (v.to(part.device) for v in SOUND["place"][n])
+        return (part.float() - mean) * (SOUND["norm"][0][1] / sd)
     if a.log:
         return (part.float() - mean) / sd
     if n > 0:  # bring the added pictures to the scale of the first one, which stays as the authors have it
@@ -505,7 +533,7 @@ def sound_pictures(ds, name):
     if "norm" not in SOUND:
         learn_scale(x[:2048])
     for n, k in enumerate(KINDS):
-        if a.log or n > 0:
+        if a.log or a.against_average or n > 0:
             for part in x.split(256):
                 part[:, k] = to_scale(part[:, k], n).half()
     return x
@@ -645,9 +673,14 @@ if a.beam:
     room = None
     if a.average_room:  # every fourth pixel of up to 2,000 training maps
         room = echo_model.average_room(torch.stack([torch.as_tensor(train_set[i][1][0][2::4, 2::4]) for i in np.unique(np.linspace(0, len(train_set) - 1, 2000).astype(int))]) * MAX_D, a.bins, MAX_D)
+    corners = ()
+    if a.corners:
+        corners = echo_model.heights(torch.stack([torch.as_tensor(train_set[i][1][0][2::4, 2::4]) for i in np.unique(np.linspace(0, len(train_set) - 1, 2000).astype(int))]) * MAX_D, [float(v) for v in a.view.split(",")])
+        print(f"floor {corners[0]:.2f} m below and ceiling {corners[1]:.2f} m above the camera in most training maps")
     beam = echo_model.Beam([2] * len(VIEWS) + [1] * (a.delay > 0), [SOUND["t0"][k] for k in first], [SOUND["per_m"][k] for k in first], a.bins, MAX_D,
                             view=[float(v) for v in a.view.split(",")], walls=a.walls, turn=a.wall_step, size=a.beam_size, again=not a.faster, whole=a.whole, drop=a.drop, room=room,
-                            bands=a.bands, before_after=(1, 3, 9, 27) if a.before_after else (), picture=a.picture, deeper=a.deeper, find_ears=a.find_ears)
+                            bands=a.bands, before_after=[int(g) for g in a.gaps.split(",")] if a.before_after else (), picture=a.picture, deeper=a.deeper, find_ears=a.find_ears,
+                            all_moments=a.all_moments, along_ray=a.along_ray, smooth=a.smooth, corners=corners)
     net = echo_model.WithBeam(net, beam, echo_model.Edges(a.bins) if a.edges else None)
     print(f"beam layer, {sum(p.numel() for p in beam.parameters()) / 1e6:.2f} M parameters")
 net = net.to(device)
@@ -656,8 +689,8 @@ if a.init:
     ik = torch.load(a.init, map_location=device)
     left = core.load_state_dict(ik["model"], strict=not a.beam)
     new = sorted({".".join(k.split(".")[:2 if k.startswith("beam.") else 1]) for k in left.missing_keys
-                  if not (k.startswith("beam.listen.") and (".steps." in k or ".out." in k))})  # parts that the other model does not have (BeforeAfter changes nothing at first)
-    assert not left.unexpected_keys and set(new) <= {"unet", "edges", "beam.whole", "beam.tell", "beam.shift", "beam.room", "beam.picture", "beam.ears"}, "--init is from another network"
+                  if not (k.startswith("beam.listen.") and any(v in k for v in (".steps.", ".out.", ".norm.", ".ask.", ".think.")))})  # parts that the other model does not have (BeforeAfter and AllOthers change nothing at first)
+    assert not left.unexpected_keys and set(new) <= {"unet", "edges", "beam.whole", "beam.tell", "beam.shift", "beam.room", "beam.picture", "beam.ears", "beam.ray"}, "--init is from another network"
     print(f"initialised from {a.init} (its epoch {ik.get('epoch')}){', not in it and new: ' + ', '.join(new) if new else ''}")
 assert not ((a.mirror_aug or a.tta) and a.channels != "both"), "--mirror_aug and --tta need both ears"
 if a.teacher and not a.test_only:
@@ -699,23 +732,34 @@ def short_numbers():
     return torch.autocast(device, torch.float16 if device == "cuda" else torch.bfloat16) if a.amp else contextlib.nullcontext()
 
 
-opt = torch.optim.AdamW([dict(params=net.unet.parameters()), dict(params=[v for k, v in net.named_parameters() if not k.startswith("unet.")], lr=a.beam_lr)]
+layer = [(k, v) for k, v in net.named_parameters() if not k.startswith("unet.")]
+pulled = [k for k, v in layer if v.ndim > 1 and not k.endswith("room")]  # the weights, not the offsets and not the average room
+opt = torch.optim.AdamW((([dict(params=net.unet.parameters())] if a.arch != "beam" else [])
+                         + [dict(params=[v for k, v in layer if (k in pulled) == q], weight_decay=a.decay * q, **(dict(lr=a.beam_lr) if a.arch != "beam" else {})) for q in (True, False)])
+                        if a.beam and a.decay else
+                        [dict(params=net.unet.parameters()), dict(params=[v for k, v in layer], lr=a.beam_lr)]
                         if a.beam and a.arch != "beam" else net.parameters(), lr=a.lr)
 sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.01) if a.cosine else None
 assert not a.cosine_time or (a.max_minutes and not a.cosine), "--cosine_time needs --max_minutes, and not --cosine"
 top_lr = [g["lr"] for g in opt.param_groups]
 ema_net = None
-if a.ema:
+assert not (a.ema and a.average), "--ema or --average, not both"
+if a.ema or a.average:
     import copy
     ema_net = copy.deepcopy(net)
-ema_core = (ema_net.module if isinstance(ema_net, nn.DataParallel) else ema_net) if a.ema else None
+ema_core = (ema_net.module if isinstance(ema_net, nn.DataParallel) else ema_net) if ema_net is not None else None
+ema_steps = 0
 
 
 def ema_update():
+    """The averaged weights follow the new ones. The power of --average (Karras et al., CVPR 2024) needs no guess how long the training will be."""
+    global ema_steps
+    ema_steps += 1
+    old = a.ema or (1 - 1 / ema_steps) ** (a.average + 1)
     with torch.no_grad():
         for pe, p in zip(ema_core.state_dict().values(), core.state_dict().values()):
             if pe.dtype.is_floating_point:
-                pe.mul_(a.ema).add_(p.detach(), alpha=1 - a.ema)
+                pe.mul_(old).add_(p.detach(), alpha=1 - old)
             else:
                 pe.copy_(p)
 l1 = nn.L1Loss()
@@ -866,6 +910,7 @@ if os.path.exists(ckpt_path):
     start, history = ck["epoch"] + 1, ck["history"]
     if ema_core is not None:
         ema_core.load_state_dict(ck.get("ema", ck["model"]))
+        ema_steps = ck.get("ema_steps", 0)
     if sched is not None:
         for _ in range(ck["epoch"]):
             sched.step()
@@ -907,7 +952,17 @@ if not a.test_only:
                 audio, gt = echo_model.stretch(audio, gt, size, T0, SCALE)
             if a.colour:
                 curve = nn.functional.interpolate((0.5 if a.root else 1) * a.colour * torch.randn(audio.shape[0], 1, 6, device=device), size=audio.shape[-2], mode="linear", align_corners=True)
-                audio[:, :2 * len(VIEWS)] = audio[:, :2 * len(VIEWS)] * 10 ** (curve / 20)[..., None]  # the pictures of loudness only, not the delay between the ears
+                louder = 10 ** (curve / 20)[..., None]
+                audio[:, :2 * len(VIEWS)] = audio[:, :2 * len(VIEWS)] * louder  # the pictures of loudness only, not the delay between the ears
+                if a.against_average:  # there 0 is the average loudness, not silence
+                    zero = torch.cat([mean / sd for mean, sd in SOUND["place"][:len(VIEWS)]]).to(device) * SOUND["norm"][0][1]
+                    audio[:, :2 * len(VIEWS)] += zero * (louder - 1)
+            if a.one_ear:  # that ear hears nothing, and there is no delay between the ears
+                off, left = torch.rand(audio.shape[0], device=device) < a.one_ear, torch.rand(audio.shape[0], device=device) < 0.5
+                ears = 2 * len(VIEWS)
+                for ear, gone in ((0, off & left), (1, off & ~left)):
+                    audio[:, ear:ears:2] = audio[:, ear:ears:2].masked_fill(gone[:, None, None, None], 0.0)
+                audio[:, ears:] = audio[:, ears:].masked_fill(off[:, None, None, None], 0.0)
             if a.freq_mask:  # SpecAugment style: hide one random frequency band per sample
                 F = audio.shape[-2]
                 width = torch.randint(0, a.freq_mask + 1, (audio.shape[0], 1), device=device)
@@ -962,18 +1017,18 @@ if not a.test_only:
         assert np.isfinite(losses).all(), "the loss is no longer a number"
         if sched is not None:
             sched.step()
-        val = evaluate(val_set, model=ema_net)
+        val = evaluate(val_set, model=ema_net if a.ema else None)
         row = dict(epoch=epoch, train_loss=float(np.mean(losses)), seconds=round(time.time() - t0, 1),
                    **{f"val_{k}": float(v) for k, v in val.items()})
         history.append(row)
         print(f"epoch {epoch:3d}  loss {row['train_loss']:.4f}  val rmse {val['rmse']:.3f}  "
               f"rel {val['rel']:.3f}  d1 {val['d1']:.3f}  ({row['seconds']}s)", flush=True)
         torch.save(dict(model=core.state_dict(), optimizer=opt.state_dict(), epoch=epoch,
-                        history=history, **({"ema": ema_core.state_dict()} if ema_core is not None else {})), ckpt_path + ".tmp")
+                        history=history, **({"ema": ema_core.state_dict(), "ema_steps": ema_steps} if ema_core is not None else {})), ckpt_path + ".tmp")
         os.replace(ckpt_path + ".tmp", ckpt_path)  # never leaves a half-written checkpoint
         if val["d1"] > best_d1:  # model choice uses validation data only, never test
             best_d1 = val["d1"]
-            torch.save(dict(model=(ema_core if ema_core is not None else core).state_dict(), epoch=epoch, val={k: float(v) for k, v in val.items()}), best_path + ".tmp")
+            torch.save(dict(model=(ema_core if a.ema else core).state_dict(), epoch=epoch, val={k: float(v) for k, v in val.items()}), best_path + ".tmp")
             os.replace(best_path + ".tmp", best_path)
         with open(hist_path, "w") as f:
             json.dump(history, f, indent=1)
@@ -1001,7 +1056,7 @@ def save(parts, name):
 
 
 # ---- final scores on test ----
-if ema_core is not None:  # "last epoch" = the averaged weights at the end
+if a.ema:  # "last epoch" = the averaged weights at the end
     core.load_state_dict(ema_core.state_dict())
 rows = {}
 name = "beam layer alone" if a.arch == "beam" else f"U-Net ({a.channels})" + ", beam layer" * a.beam if not own_net else {"echo": "ask the sound", "photo": "sees the photo", "depth": "sees the depth"}[a.input]
@@ -1011,6 +1066,23 @@ if os.path.exists(best_path):
     bk = torch.load(best_path, map_location=device)
     core.load_state_dict(bk["model"])
     name = f"{name}, best val epoch {bk['epoch']}"
+    if a.average and ema_steps:
+        ways = [(name, bk["model"]), ("  average of the end of the training", {k: v.clone() for k, v in ema_core.state_dict().items()})]
+        for_val = []
+        for _, weights in ways:
+            core.load_state_dict(weights)
+            for_val.append(float(evaluate(val_set, tta=a.tta)["d1"]))
+        print(f"validation d1{' with mirror' * a.tta}: best epoch {for_val[0]:.4f}, average of the end of the training {for_val[1]:.4f}. The better one is saved", flush=True)
+        better = int(for_val[1] > for_val[0])
+        core.load_state_dict(ways[1 - better][1])  # first the scores of the other one
+        for tag, ds in test_sets.items():
+            rows[f"{ways[1 - better][0]}{tag}"] = evaluate(ds)
+            if a.tta:
+                rows[f"{ways[1 - better][0]}{tag}, mirror TTA"] = evaluate(ds, tta=True)
+        name, bk["model"] = ways[better]
+        core.load_state_dict(bk["model"])
+        if better:
+            torch.save(bk, best_path)
     for tag, ds in test_sets.items():
         keep = [] if a.save_preds else None
         odds = [] if a.save_preds and a.bins else None

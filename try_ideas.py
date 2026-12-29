@@ -12,6 +12,7 @@ something about every idea.
 
   python try_ideas.py --data ROOMS --out DIR          ROOMS: made by berkeley_rooms.py --keep_far (or by simulate_rooms.py)
   python try_ideas.py ... --always wg --ideas tpnulvkm  the second set of 8 ideas, all setups with walls and louder with distance
+  python try_ideas.py ... --always wgt --ideas deijoqyz  the third set
 """
 import argparse
 import json
@@ -35,7 +36,10 @@ ALL = {"w": "walls are mirrors", "g": "louder with distance", "h": "holes: their
        "r": "hears the room as a whole", "f": "a band of pitches is blanked", "a": "starts from the average room", "s": "rooms stretched to other sizes",
        "t": "hears before and after", "p": "32 bands of pitches, not 16", "b": "whole picture per distance", "n": "two more 3D looks",
        "u": "learned edges", "l": "training goal closer to d1", "v": "square root of the loudness", "k": "finds out where the ears sit",
-       "m": "a stretch of time is blanked"}
+       "m": "a stretch of time is blanked",
+       "d": "neighbour directions sound alike", "e": "every moment hears all others", "i": "a tile's distances compare notes",
+       "j": "weights pulled towards zero", "o": "sound against the average sound", "q": "corners with floor and ceiling",
+       "y": "blends of two recordings", "z": "one ear switched off at times"}
 p = argparse.ArgumentParser()
 p.add_argument("--data", required=True)
 p.add_argument("--out", required=True)
@@ -49,12 +53,14 @@ p.add_argument("--view", default="85,54", help="field of view of the depth camer
 p.add_argument("--check_every", type=int, default=6000, help="recordings between two looks at the validation recordings")
 p.add_argument("--ideas", default="wghcrfas", help="the letters of the 8 ideas to try (ALL in this script)")
 p.add_argument("--always", default="", help="letters of ideas that are on in every setup")
+p.add_argument("--keep", action="store_true", help="setups that are already finished in --out are not trained again")
 p.add_argument("--one", default="", help="(used by the script itself) train this one setup")
 a = p.parse_args()
 IDEAS = {k: ALL[k] for k in a.ideas}
 assert len(IDEAS) == 8 and all(k in ALL and k not in IDEAS for k in a.always), "8 different letters in --ideas, and none of them in --always"
 SIDE, MAP, BINS = 128, 64, 32
 WIDE, NEAR = (float(v) for v in a.views.split(","))
+AVERAGES = {"a tenth": 7, "a fifth": 2}  # step t counts t ** 7 or t ** 2 times: the average of the network over about that share of the training
 KINDS = (slice(0, 2), slice(2, 4), slice(4, 5))  # two ears far, two ears near, delay between the ears
 FIRST = (0 if WIDE >= a.far else sound.START, sound.START, sound.START)
 
@@ -160,17 +166,24 @@ def train_one(name):
     norm = None
     some = sounds(np.random.default_rng(0).choice(train, min(1024, len(train)), replace=False))
     norm = [(some[:, k].mean().item(), some[:, k].std().item()) for k in KINDS]
+    if "o" in on:  # every pitch and moment against its average over the recordings, both ears alike: what is always there (loudspeaker, robot) goes away
+        both = [torch.cat([some[:, k], swap(some)[:, k]]) for k in KINDS]
+        norm = [(v.mean(0), (v.var(0) + 0.01 * v.var()).sqrt()) for v in both]
     per = [256 / t[-1].item() for t in at]  # columns per sample, the layer counts 256 of them
     direct = [sound.START * q - 0.5 for q in per]  # column of the direct sound
+    room_heights = echo_model.heights(torch.from_numpy(D[train[::7], 0].astype(np.float32)), [float(v) for v in a.view.split(",")]) if "q" in on else ()
     net = echo_model.Beam([2, 2, 1], direct, [2 / sound.SPEED * sound.SR * q for q in per], BINS, a.far,
                           view=[float(v) for v in a.view.split(",")], walls=4 if "w" in on else 0, size=0.5, again=False, whole=16 if "r" in on else 0,
-                          bands=32 if "p" in on else 16, before_after=(1, 3, 9) if "t" in on else (), picture="b" in on, deeper=2 if "n" in on else 0, find_ears="k" in on)
+                          bands=32 if "p" in on else 16, before_after=(1, 3, 9) if "t" in on else (), picture="b" in on, deeper=2 if "n" in on else 0, find_ears="k" in on,
+                          all_moments="e" in on, along_ray="i" in on, smooth=5 if "d" in on else 0, corners=room_heights)
     if "u" in on:
         net = torch.nn.Sequential(net, echo_model.Edges(BINS, MAP // 16))
     if "a" in on:
         net = KnowsAverage(net, echo_model.average_room(torch.from_numpy(D[train[::7], 0].astype(np.float32)), BINS, a.far))
     answer = lambda x: F.interpolate(net(x), size=(MAP, MAP), mode="bilinear", align_corners=False)
-    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+    pull = lambda k, v: v.ndim > 1 and not k.endswith("room")  # the weights, not the offsets and not the average room
+    opt = torch.optim.AdamW([dict(params=[v for k, v in net.named_parameters() if pull(k, v) == q], weight_decay=0.3 * q) for q in (True, False)]
+                            if "j" in on else net.parameters(), lr=1e-3)
     truth = torch.from_numpy(np.concatenate([D[val, 0], D[test, 0]]).astype(np.float32))
 
     def look(idx, true, mirror=False, keep=None):
@@ -189,6 +202,7 @@ def train_one(name):
         return torch.cat(out)
 
     rng, t0, seen, best, curve = np.random.default_rng(int(seed)), time.time(), 0, (-1, None, 0), []
+    steps, averages = 0, [[p.detach().clone() for p in net.parameters()] for _ in AVERAGES]
     while True:
         for i in np.array_split(rng.permutation(train), math.ceil(len(train) / 32)):
             gone = (time.time() - t0) / 60 / a.minutes
@@ -206,6 +220,12 @@ def train_one(name):
                 q = 10 ** (F.interpolate(3 * torch.randn(len(i), 1, 6), size=SIDE, mode="linear", align_corners=True) / (40 if "v" in on else 20))[..., None]
                 for k, (mean, sd) in zip(KINDS[:2], norm):
                     x[:, k] = x[:, k] * q + mean / sd * (q - 1)
+            if "z" in on:  # in every fifth recording one ear hears nothing (0 = the average), and there is no delay between the ears
+                off = torch.rand(len(i)) < 0.2
+                left = torch.rand(len(i)) < 0.5
+                x[:, [0, 2]] = x[:, [0, 2]].masked_fill((off & left)[:, None, None, None], 0)
+                x[:, [1, 3]] = x[:, [1, 3]].masked_fill((off & ~left)[:, None, None, None], 0)
+                x[:, 4] = x[:, 4].masked_fill(off[:, None, None], 0)
             for k in "fm":  # blank a random band of up to a fifth of the pitches, or a random stretch of up to a fifth of the time
                 if k in on:
                     size = (torch.rand(len(i)) * 25).long()
@@ -213,14 +233,22 @@ def train_one(name):
                     rows = torch.arange(SIDE)[None]
                     band = ((rows >= start[:, None]) & (rows < (start + size)[:, None]))[:, None]
                     x = x.masked_fill(band[..., None] if k == "f" else band[:, :, None], 0)
+            part, other = (rng.beta(0.2, 0.2), torch.from_numpy(rng.permutation(len(i)))) if "y" in on else (1, None)
+            if "y" in on:
+                x = part * x + (1 - part) * x[other]
             opt.zero_grad()
             q = answer(x)
-            loss = odds_loss(q, y, a.far)
+            loss = part * odds_loss(q, y, a.far)
+            if "y" in on:
+                loss = loss + (1 - part) * odds_loss(q, y[other], a.far)
             if "l" in on:
                 loss = loss + 2 * echo_model.share_outside(q, y, a.far)
             loss.backward()
             opt.step()
             seen += len(i)
+            steps += 1
+            for power, kept in zip(AVERAGES.values(), averages):
+                torch._foreach_lerp_(kept, [p.detach() for p in net.parameters()], 1 - (1 - 1 / steps) ** (power + 1))
             if seen // a.check_every > (seen - len(i)) // a.check_every or gone >= 1:
                 v = look(val, truth[:len(val)]).mean().item()
                 curve.append(round(v, 4))
@@ -235,8 +263,15 @@ def train_one(name):
     ears = [p for k, p in net.state_dict().items() if k.endswith("ears")]
     if ears:
         print(f"the ears sit {4 * ears[0][0]:.2f} m below and {4 * ears[0][1]:.2f} m ahead of the camera")
+    if room_heights:
+        now = next(4 * p for k, p in net.state_dict().items() if k.endswith("corners"))
+        print(f"floor {room_heights[0]:.2f} m below and ceiling {room_heights[1]:.2f} m above the camera in the depth maps, {now[0]:.2f} and {now[1]:.2f} m to the ears after the training")
     out = {"name": name, "val": look(val, truth[:len(val)]), "val_mirror": look(val, truth[:len(val)], True, odds),
            "test": look(test, truth[len(val):]), "test_mirror": look(test, truth[len(val):], True, odds)}
+    for n_avg, kept in enumerate(averages):  # not the best moment of the training, but the average of its end: often better in places never seen before
+        for p, q in zip(net.parameters(), kept):
+            p.data.copy_(q)
+        out[f"val_average{n_avg}"], out[f"test_average{n_avg}"] = look(val, truth[:len(val)], True), look(test, truth[len(val):], True)
     odds = torch.cat(odds).float()
     np.save(os.path.join(a.out, name + "_odds.npy"), F.avg_pool2d(odds, odds.shape[-1] // 16).half().numpy())
     torch.save(best[1], os.path.join(a.out, name + ".pt"))
@@ -270,7 +305,8 @@ def main():
     ideas = list(IDEAS)
     names = ["x" + "".join(k for k, v in zip(ideas, on) if v) + f"_s{i}" for i, on in enumerate(design(a.setups))]
     me = [sys.executable, "-W", "ignore", os.path.abspath(__file__)] + sys.argv[1:]
-    waiting, running, done = list(names), {}, {}
+    done = {q: np.load(os.path.join(a.out, q + ".npz")) for q in names if a.keep and os.path.exists(os.path.join(a.out, q + ".npz"))}
+    waiting, running = [q for q in names if q not in done], {}
     while waiting or running:
         while waiting and len(running) < a.jobs:
             q = waiting.pop(0)
@@ -293,6 +329,29 @@ def main():
             if k in sizes:
                 d1 = torch.cat([d1_of(decide(r), t) for r, t in zip(total.split(50), true.split(50))])
                 print(f"  best {k:2d}: val d1 {d1[:n[1]].mean():.3f}, test {d1[n[1]:].mean():.3f}" + (f"   ({' '.join(order[:k])})" if k < 5 else ""), flush=True)
+    blocks = {}  # recordings that belong together: a walk of the robot (Berkeley), or 20 recordings in a row in the same room
+    for q in ("val", "test"):
+        t = parts[q]
+        walk = pd.to_numeric(t["time"], errors="coerce").fillna(0) // 1e6 if "time" in t and q == "test" else pd.Series(0, t.index)
+        if walk.nunique() <= 5:
+            walk = t["place"] + (t.groupby("place").cumcount() // 20).astype(str)
+        blocks[q] = pd.factorize(walk)[0]
+
+    def redraw(q, y):
+        """Means of y (setups, recordings) for 2000 random draws of whole walks."""
+        b = blocks[q.split("_")[0]]
+        pick = np.random.default_rng(0).integers(0, b.max() + 1, (2000, b.max() + 1))
+        per, size = np.stack([np.bincount(b, v) for v in y]), np.bincount(b)
+        return per[:, pick].sum(2) / size[pick].sum(1)
+    have = [q for q in names if "val_average0" in done[q]]
+    if len(have) > 1:
+        print("\nTHE AVERAGE OF THE NETWORK OVER THE END OF THE TRAINING instead of its best moment (all setups, with mirror; +- is a 95% interval)")
+        for n_avg, share in enumerate(AVERAGES):
+            line = []
+            for q in ("val", "test"):
+                y = np.stack([done[s][f"{q}_average{n_avg}"] - done[s][q + "_mirror"] for s in have])
+                line.append(f"{q} d1 {np.mean([done[s][f'{q}_average{n_avg}'].mean() for s in have]):.3f}, difference {y.mean():+.3f} +-{1.96 * np.sqrt(y.mean(1).var(ddof=1) / len(have) + redraw(q, y).mean(0).var()):.3f}")
+            print(f"  about {share} of the training: " + "   ".join(line), flush=True)
     A = np.array([[1.0] + [0.5 if k in q.split("_")[0][1:] else -0.5 for k in ideas] for q in names])
     use = [0] + [k for k in range(1, 9) if len(set(A[:, k])) > 1] if len(names) else [0]
     A = A[:, use]
@@ -302,24 +361,14 @@ def main():
         return
     from scipy import stats
     fit = np.linalg.pinv(A)
-    blocks = {}  # recordings that belong together: a walk of the robot (Berkeley), or 20 recordings in a row in the same room
-    for q in ("val", "test"):
-        t = parts[q]
-        walk = pd.to_numeric(t["time"], errors="coerce").fillna(0) // 1e6 if "time" in t and q == "test" else pd.Series(0, t.index)
-        if walk.nunique() <= 5:
-            walk = t["place"] + (t.groupby("place").cumcount() // 20).astype(str)
-        blocks[q] = pd.factorize(walk)[0]
     print(f"\nWHAT EACH IDEA DOES (d1 with it minus d1 without it, one fit through {len(names)} setups, {spare} spare; +- is a 95% interval)")
     print(f"  {'':36s}{'val':20s}{'test':20s}{'val, mirror':20s}test, mirror")
     cols = []
     for q in ("val", "test", "val_mirror", "test_mirror"):
         y = np.stack([done[s][q] for s in names])                 # (setups, recordings)
-        b = blocks[q.split("_")[0]]
         e = fit @ y.mean(1)
         var = ((y.mean(1) - A @ e) ** 2).sum() / spare * (fit ** 2).sum(1)
-        pick = np.random.default_rng(0).integers(0, b.max() + 1, (2000, b.max() + 1))  # redraw whole walks
-        per, size = np.stack([np.bincount(b, v) for v in y]), np.bincount(b)
-        var = var + np.var((per[:, pick].sum(2) / size[pick].sum(1)).T @ fit.T, axis=0)
+        var = var + np.var(redraw(q, y).T @ fit.T, axis=0)
         cols.append((e, stats.t.ppf(0.975, spare) * np.sqrt(var)))
     for j, k in enumerate(use[1:], 1):
         print(f"  {ideas[k - 1]}  {IDEAS[ideas[k - 1]]:33s}" + "".join(f"{e[j]:+.3f} +-{w[j]:.3f}       " for e, w in cols), flush=True)

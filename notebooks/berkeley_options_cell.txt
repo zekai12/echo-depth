@@ -1,0 +1,118 @@
+run = r'''set -e -o pipefail
+START=$(date +%s); say () { echo "$(( ($(date +%s) - START) / 60 )) min: $*"; }
+B=$(find /kaggle/input -maxdepth 5 -path "*/BatvisionV1_small/train.csv" | head -1); test -n "$B" || { echo "MISSING INPUT: echo-depth-bv1" >&2; exit 1; }
+B=$(dirname $B); A=$(find /kaggle/input -maxdepth 6 -type d -path "*full/geowg_s0" | head -1); if [ -n "$A" ]; then A=$(dirname $A); echo "models of the last run: $(ls $A | grep "_s[0-9]$" | tr '\n' ' ')"; else echo "no models of the last run found, this run stands alone"; fi
+test "$(nvidia-smi -L | wc -l)" = 2 || { echo "WRONG ACCELERATOR: choose GPU T4 x2"; exit 1; }
+cd /tmp
+timeout 600 pip install -q segmentation-models-pytorch
+timeout 600 python -c "import segmentation_models_pytorch as smp; smp.encoders.get_encoder('resnet34', in_channels=2, weights='imagenet'); print('pretrained resnet34 ready')" 2>&1 | tail -1
+for U in AmandineBtto/Batvision-Dataset zekai12/echo-depth; do timeout 300 git clone -q https://github.com/$U.git; done
+{ grep -q -- 'add_argument("--average"' echo-depth/train_bv2.py; } || { echo "OLD CODE ON GITHUB: merge the last pull request first, then run this again" >&2; exit 1; }
+AC=/tmp/Batvision-Dataset/UNetSoundOnly; T=/tmp/runs; W=/kaggle/working/options; P=/tmp/rooms; mkdir -p $T $W
+timeout 5400 python echo-depth/berkeley_rooms.py --bv1 $B --n 0 --n_val 1200 --n_test 0 --keep_far --workers 48 --out $P
+BOTH=/tmp/both; mkdir -p $BOTH; ln -sfn $P/Berkeley $BOTH/Berkeley; TAR=$(find /kaggle/input -maxdepth 6 -path "*practice/rooms.tar" | head -1)
+if [ -n "$TAR" ]; then  # the real recordings and the simulated ones of echo-depth-practice together, simulated ones only for training
+  if [ -d $TAR ]; then cp -r $(dirname $(find $TAR -name Sim0 | head -1))/Sim* $BOTH/; else tar xf $TAR -C $BOTH; fi
+  for S in $BOTH/Sim*; do tail -n +2 $S/val.csv >> $S/train.csv; for Q in val test; do head -1 $S/train.csv > $S/$Q.csv; done; done
+  echo "$(cat $BOTH/Sim*/train.csv | grep -vc index) simulated recordings are mixed into the training of some runs"
+else echo "NO SIMULATED ROOMS FOUND (echo-depth-practice), the option M does nothing"; fi
+PRAC=$(find /kaggle/input -maxdepth 7 -path "*practice/geowg/best.pt" | head -1); if [ -n "$PRAC" ]; then echo "practised model found: $PRAC"; else echo "NO PRACTISED MODEL FOUND (echo-depth-practice), the option P does nothing"; fi
+say "all recordings are ready, training starts, $(df -h --output=avail /tmp | tail -1 | tr -d ' ') of the disk is free"
+guard () {  # keeps an eye on the computer's memory: if it gets nearly full, the largest run stops instead of everything
+  while sleep 5; do
+    M=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo); echo $M >> $T/memory.txt
+    if [ $M -lt 2 ]; then V=$(ps -eo pid,rss,args --sort=-rss | awk '$4 ~ /train_bv2/ && !n++ {print $1}'); say "MEMORY NEARLY FULL, stopping the largest run"; if [ -n "$V" ]; then kill $V || true; fi; sleep 60; fi
+  done
+}
+guard & trap "kill $! 2> /dev/null || true" EXIT
+GO="python echo-depth/train_bv2.py --authors_code $AC --fresh --max_depth 12 --bins 64 --workers 4 --epoch_size 8000 --epochs 999 --cosine_time --tta --adapt --average 2 --save_preds --mirror_aug --freq_mask 48"
+BEST="--line_up --views 13,6 --delay 6 --view 85,54 --arch beam --beam --walls 8 --gain 1"; R=0.001  # the best setup of the last run and its learning rate
+run () {  # one network, four options, 8 of the 16 combinations, chosen so that every option is on in half of them and no two go together. The letters behind the x
+  # are the same as in the test bench (try_ideas.py), capital letters are only here:
+  # P = starts from the model that practised in simulated rooms, M = simulated rooms mixed in, B = bigger layer, D = a tenth of the numbers dropped. P does not go together with B d n o p q v
+  N=$1; K=${N%_s*}; O="$BEST --data $P --share /tmp/share"
+  for L in $(echo ${K#x} | grep -o .); do
+    case $L in
+      h) O="$O --skip_holes 1";;       # pixels next to holes are left out
+      c) O="$O --colour 3";;           # the loudness of the pitches changes at random, like in rooms with other walls
+      r) O="$O --whole 32";;           # hears the room as a whole
+      a) O="$O --average_room";;       # starts from the average room
+      s) O="$O --stretch 1.25";;       # rooms stretched to other sizes (not together with o)
+      t) O="$O --before_after";;       # every moment hears what comes before and after
+      p) O="$O --bands 32";;           # 32 bands of pitches
+      b) O="$O --picture";;            # every distance hears what the whole picture says about it
+      n) O="$O --deeper 2";;           # two more looks at the neighbouring tiles and distances
+      u) O="$O --edges";;              # learned edges
+      l) O="$O --outside 2";;          # training goal closer to d1
+      v) O="$O --root";;               # square root of the loudness
+      k) O="$O --find_ears";;          # finds out where the ears sit
+      m) O="$O --time_mask 48";;       # a stretch of time blanked
+      d) O="$O --smooth 5";;           # neighbour directions sound alike
+      e) O="$O --all_moments";;        # every moment can listen to all others
+      i) O="$O --along_ray";;          # the distances of a tile compare notes
+      j) O="$O --decay 0.3";;          # weights pulled towards zero
+      o) O="$O --against_average";;    # sound against the average sound
+      q) O="$O --corners";;            # corners with floor and ceiling echo, too (not together with k)
+      y) O="$O --mixup 0.2";;          # blends of two recordings
+      z) O="$O --one_ear 0.2";;        # one ear switched off at times
+      B) O="$O --beam_size 1.5";;
+      D) O="$O --drop 0.1";;
+      M) O="$O --data $BOTH --share /tmp/share_both";;
+      P) if [ -n "$PRAC" ]; then O="$O --init $PRAC"; fi;;
+      *) say "UNKNOWN LETTER $L in $N"; return 0;;
+    esac
+  done
+  B=$(date +%s)
+  for TRY in "--faster --amp --batch_size 64" "--amp --batch_size 64" "--batch_size 64" "--batch_size 32"; do
+    if [ $(( $(date +%s) - START )) -gt $LAST ]; then say "SKIPPED $N, out of time"; break; fi
+    if timeout $(( MINUTES * 60 + 3000 )) $GO $O --max_minutes $MINUTES --lr $R $TRY --seed ${N##*_s} --out $T/$N > $W/$N.log 2>&1; then
+      say "$N done in $(( ($(date +%s) - B) / 60 )) min ($(grep -c '^epoch' $W/$N.log) x 8000 recordings), best val d1 $(awk '/^epoch/ {for (i = 1; i < NF; i++) if ($i == "d1" && $(i + 1) > b) b = $(i + 1)} END {print b}' $W/$N.log), test d1 alone and with mirror: $(awk '/best val epoch/ {printf "%s ", $(NF - 2)}' $W/$N.log), the same with the average of the end of the training: $(awk '/^ *average of the end/ {printf "%s ", $(NF - 2)}' $W/$N.log)"; break
+    fi
+    say "FAILED $N ($TRY): $(tail -1 $W/$N.log)"; rm -rf "${T:?}/${N:?}"
+  done
+  rm -f $T/$N/last.pt $T/$N/test_odds.npy $T/$N/val_odds.npy  # the odds averaged with the mirrored room are kept, they are always better
+  if [ -f $T/$N/val_odds_mirror.npy ]; then
+    mkdir -p $W/$N; cp $T/$N/best.pt $T/$N/*.json $T/$N/*.csv $W/$N/
+    for F in $T/$N/*_odds_mirror.npy; do gzip -1 -c $F > $W/$N/$(basename $F).gz; done
+  fi
+}
+export -f run say; export AC T W P BOTH PRAC GO BEST R START MINUTES=135 LAST=33000
+JOBS="x_s10 xtaph_s11 xtp_s12 xah_s13 xta_s14 xph_s15 xth_s16 xap_s17"
+echo $JOBS | tr ' ' '\n' | xargs -P 2 -n 1 --process-slot-var=CUDA_VISIBLE_DEVICES bash -c 'run $0' || true
+say "training finished, never less than $(awk 'NR == 1 || $1 < m {m = $1} END {print m}' $T/memory.txt) GB of the computer's memory was free"
+grep -h "most GPU memory\|^lined up\|^beam layer,\|^the ears sit\|^floor " $W/*.log | sort | uniq -c || true
+grep -h "dummy:" $W/*.log | tr -s ' ' | sort -u || true
+for N in $JOBS; do grep "^validation d1" $W/$N.log | sed "s/^/$N: /" || true; done
+python - $T << 'E' || true
+import glob, sys, numpy as np, pandas as pd
+d = []
+for f in glob.glob(sys.argv[1] + "/*/test_results.csv"):
+    t = pd.read_csv(f, index_col=0)["d1"]
+    best, end = (t[[k for k in t.index if w in k and "mirror" in k]] for w in ("best val epoch", "average of the end"))
+    if len(best) and len(end): d.append(end.iloc[0] - best.iloc[0])
+if len(d) > 1: print(f"AVERAGE OF THE END OF THE TRAINING instead of the best epoch, {len(d)} runs, with mirror: test d1 {np.mean(d):+.3f} on average, from {min(d):+.3f} to {max(d):+.3f}")
+E
+G=""; MIX=""
+for K in $(echo $JOBS | tr ' ' '\n' | sed 's/_s.*//' | awk '!n[$0]++'); do G="$G --group $K $(echo $JOBS | tr ' ' '\n' | grep "^${K}_s" | sed "s|^|$T/|" | tr '\n' ' ')"; MIX="$MIX+$K"; done
+echo "PUBLISHED FOR THIS TEST SET: U-Net d1 0.508, RMSE 1.336 (Brunetto et al. 2023); V2E-CCL d1 0.569 (Ismail et al. 2026)"
+timeout 5400 python echo-depth/compare_bv2.py --authors_code $AC --data $P --max_depth 12 --back 0 $G --mix all=${MIX#+} --ways "mirror, likeliest" "mirror, average" --save $W/teams \
+  --factors t="hears before and after" a="starts from the average room" p="32 bands of pitches" h="holes: their edges left out" 2>&1 | grep -v "Warning\|thresh =\|log_10 =\|return " || echo "COMPARISON FAILED, the models are saved"
+rm -rf /tmp/share /tmp/share_both; OLD=""  # makes room on the disk for the odds of the last run
+if [ -n "$A" ]; then for F in $A/*_s[0-9]; do N=last_$(basename $F)
+  if [ -f $F/val_odds_mirror.npy.gz ] && [ -f $F/test_odds_mirror.npy.gz ]; then mkdir -p $T/$N; for Q in val test; do gunzip -c $F/${Q}_odds_mirror.npy.gz > $T/$N/${Q}_odds_mirror.npy; done; OLD="$OLD $T/$N"; fi; done; fi
+say "the best team of all models, chosen on the validation recordings"
+ALL=$(for N in $JOBS; do if [ -f $T/$N/val_odds_mirror.npy ]; then echo $T/$N; fi; done | tr '\n' ' ')
+timeout 3600 python echo-depth/mix_bv2.py --authors_code $AC --data $P --max_depth 12 --runs $ALL $OLD --base $ALL --out $T/team 2>&1 | grep -v Warning || echo "TEAM FAILED, the models are saved"
+mkdir -p $W/team; cp $T/team/team.json $W/team/ || true
+timeout 1500 python echo-depth/diagnose_bv2.py $AC $P $T/team --max_depth 12 --layout --every 5 2>&1 | grep -v Warning || echo "DIAGNOSIS FAILED, the models are saved"
+say "the same team with flat walls, floor and ceiling"
+timeout 1800 python echo-depth/flat_walls.py --authors_code $AC --data $P --runs $T/team --max_depth 12 --view 85,54 --out $W/flat 2>&1 | grep -v Warning || echo "FLAT WALLS FAILED, the models are saved"
+FLAT=(); if [ -f $W/flat/test_preds.npy ]; then FLAT=(--new_runs $W/flat --new_name "with flat walls"); fi
+say "pictures of that team"
+timeout 1800 python echo-depth/gallery_bv2.py --authors_code $AC --data $P --berkeley --sure --runs $T/team "${FLAT[@]}" --out $W/gallery 2>&1 | grep -v Warning || echo "PICTURES FAILED, the models are saved"
+du -sh $W; say "ALL DONE"; touch /tmp/finished
+'''
+open("/tmp/run.sh", "w").write(run)
+!bash /tmp/run.sh 2>&1
+import os
+assert os.path.exists("/tmp/finished"), "Stopped early, the reason is in the log above"

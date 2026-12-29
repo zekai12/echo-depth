@@ -3,6 +3,10 @@
 One model:   photo | true depth | from echoes | error                             gallery.png, gallery_3d.png, .gif, .html
 Two models:  photo | true depth | before | after | how sure | change in error     compare.png, compare_3d.png, .gif, .html
              (the second one can also be the same model with flat walls, from flat_walls.py)
+Three models: --third_runs adds one more column after the second model. The change in error is the last model against the first.
+
+--sure adds a 3D view that shows only the points the model is sure about, as radar and sonar machines drop weak echoes. In the 3D page a
+menu does the same for every view.
 
 Uses predictions saved by train_bv2.py --save_preds. Several runs are combined: depth maps are averaged, and if all runs have
 saved odds (--bins), the odds are multiplied and the likeliest distance is taken, which also tells how sure the model is.
@@ -39,8 +43,11 @@ p.add_argument("--authors_code", required=True)
 p.add_argument("--data", required=True)
 p.add_argument("--runs", nargs="+", required=True)
 p.add_argument("--new_runs", nargs="+", default=[], help="a second model to compare with --runs")
+p.add_argument("--third_runs", nargs="+", default=[], help="a third model, drawn after the second one")
 p.add_argument("--name", default="from echoes", help="title for --runs")
 p.add_argument("--new_name", default="new model", help="title for --new_runs")
+p.add_argument("--third_name", default="with flat walls", help="title for --third_runs")
+p.add_argument("--sure", action="store_true", help="one more 3D view: only the surer half of the points of the best model with odds")
 p.add_argument("--out", required=True)
 p.add_argument("--per_location", type=int, default=2)
 p.add_argument("--berkeley", action="store_true", help="--data was made by berkeley_rooms.py --keep_far, distances up to 12 m")
@@ -58,7 +65,7 @@ torchaudio.load = _sf_load
 sys.path.insert(0, a.authors_code)
 from dataloader.BatvisionV2_Dataset import BatvisionV2Dataset  # noqa: E402
 from utils_criterion import compute_errors  # noqa: E402
-from odds import NEAR, centres, decide, unpack  # noqa: E402
+from odds import NEAR, centres, decide, decide_cpu, unpack  # noqa: E402
 
 MAX_D = 12.0 if a.berkeley else 30.0
 a.hfov = a.hfov or (85.0 if a.berkeley else 87.0)
@@ -92,7 +99,7 @@ def load(runs):
         c, step = centres(odds[0].shape[1], MAX_D)
         for i in range(0, n_all, 8):
             m = (sum(torch.log(unpack(q[i:i + 8], dev).clamp(min=1e-4)) for q in odds) / len(odds)).softmax(1)
-            d = decide(m, MAX_D)
+            d = (decide_cpu if dev == "cpu" else decide)(m, MAX_D)
             k = (torch.log(d) - math.log(NEAR)) / step - 0.5                       # position of the picked distance, in bins
             near = (math.log(1.25) / step + 0.5 - (torch.arange(len(c), device=dev)[None, :, None, None] - k).abs()).clamp(0, 1)
             maps.append(d[:, 0].cpu().numpy()); sure.append((m * near).sum(1).cpu().numpy())   # probability within 25% of the pick
@@ -106,13 +113,13 @@ def load(runs):
     return q, s, e
 
 
-models = [(a.name, *load(a.runs))] + ([(a.new_name, *load(a.new_runs))] if a.new_runs else [])
+models = [(n, *load(r)) for n, r in ((a.name, a.runs), (a.new_name, a.new_runs), (a.third_name, a.third_runs)) if r]
 for (name, _, _, e), want in zip(models, a.expect_d1):
     assert abs(e[:, 2].mean() - want) < 0.01, f"{name}: d1 {e[:, 2].mean():.3f} instead of {want}, stopping"
     print(f"{name}: d1 {e[:, 2].mean():.3f}, {want} expected, so the order of the samples is right")
-if a.new_runs:
-    old, new = models[0][3], models[1][3]
-    print(f"\n{'':28s}  images   d1 {a.name} -> {a.new_name}       RMSE")
+for name, _, _, new in models[1:]:
+    old = models[0][3]
+    print(f"\n{'':28s}  images   d1 {a.name} -> {name}       RMSE")
     for L in ["all"] + sorted(set(loc)):
         k = np.ones(n_all, bool) if L == "all" else loc == L
         d0, d1, r0, r1 = old[k, 2].mean(), new[k, 2].mean(), old[k, 1].mean(), new[k, 1].mean()
@@ -130,6 +137,14 @@ if sure is not None:
             print(f"  says {lo:4.0%} to {min(hi, 1):4.0%}: {k.sum() / known.sum():4.0%} of the pixels, right in {right[k].mean():.0%}")
     half = np.median(sure[known])
     print(f"  surer half of all pixels (above {half:.0%}): right in {right[known & (sure >= half)].mean():.0%}, the other half in {right[known & (sure < half)].mean():.0%}")
+    print("  A machine can keep quiet where it is not sure. Right among the points it is surest about:")
+    print(f"    {'share of the points':28s}" + "".join(f"{v:8.0%}" for v in (1, .75, .5, .25, .1)))
+    t = gt[:, 2::4, 2::4]
+    for n, q, p_right, _ in models:
+        if p_right is not None:
+            order = np.argsort(-p_right[:, 2::4, 2::4][t > 0], kind="stable")
+            hit = (np.maximum(q[:, 2::4, 2::4] / np.maximum(t, 1e-6), t / np.maximum(q[:, 2::4, 2::4], 1e-6)) < 1.25)[t > 0][order]
+            print(f"    {n:28s}" + "".join(f"{hit[:max(1, int(v * len(hit)))].mean():8.0%}" for v in (1, .75, .5, .25, .1)), flush=True)
 
 
 def photo(i):
@@ -196,13 +211,13 @@ for row, i in enumerate(picks):
         bar = show(row, c, z, title, dict(ticks=ticks, extend="both") if c == first + len(models) else None, **kw)
     bar.ax.set_yticklabels([f"{m:g} m" for m in ticks]); bar.ax.minorticks_off()
     if sure is not None:
-        show(row, cols - 2, np.where(frame > 0, big(sure[i]), np.nan), "how sure the model is", dict(format=matplotlib.ticker.PercentFormatter(1.0)), cmap="cividis", vmin=0, vmax=1)
+        show(row, cols - 2, np.where(frame > 0, big(sure[i]), np.nan), "how sure the model is" if len(models) < 3 else f"how sure: {name}", dict(format=matplotlib.ticker.PercentFormatter(1.0)), cmap="cividis", vmin=0, vmax=1)
     miss = [np.abs(big(q[i]) - t) for _, q, _, _ in models]
     if two:
-        show(row, cols - 1, miss[1] - miss[0], "change in error, blue = better now", dict(extend="both", label="m"), cmap="RdBu_r", vmin=-2, vmax=2)
+        show(row, cols - 1, miss[-1] - miss[0], "change in error, blue = better now", dict(extend="both", label="m"), cmap="RdBu_r", vmin=-2, vmax=2)
     else:
         show(row, cols - 1, miss[0], "error", dict(extend="max", label="m"), cmap="magma", vmin=0, vmax=5)
-who = f"{a.name}: {len(a.runs)} runs combined" + (f". {a.new_name}: {len(a.new_runs)} runs combined" if two else "")
+who = f"{a.name}: {len(a.runs)} runs combined" + "".join(f". {n}: {len(r)} runs combined" for n, r in ((a.new_name, a.new_runs), (a.third_name, a.third_runs)) if r)
 fig.suptitle(f"{PLACE}, " + ("one random test recording from each of 8 walks on a floor that no model has seen" if a.berkeley else f"{a.per_location} random test recordings per room")
              + f". {who}. Blank = no camera reading.", fontsize=12)
 stem = "compare" if two else "gallery"
@@ -236,6 +251,18 @@ def look(d, rgb, pivot, turn, tilt, s=1):
 
 rooms = [next(j for j in picks if loc[j] == L) for L in places]
 shapes = {i: [("true depth (camera)", true[i])] + [(f"{n}: d1 {e[i, 2]:.2f}", big(q[i])) for n, q, _, e in models] for i in rooms}
+trust = {i: [None] * len(shapes[i]) for i in rooms}  # how sure the model is at every point of these views (flat walls: as sure as the model they come from)
+if sure is not None:
+    cuts = [0.0] + [float(np.quantile(sure[:, 2::4, 2::4][gt[:, 2::4, 2::4] > 0], v)) for v in (0.5, 0.75)]  # all points, the surer half, the surest quarter
+    for i in rooms:
+        last = None
+        for c, (_, _, p_right, _) in enumerate(models, start=1):
+            last = p_right if p_right is not None else last
+            trust[i][c] = None if last is None else big(last[i])
+        if a.sure:
+            keep = (sure[i] >= cuts[1]) & (gt[i] > 0)
+            shapes[i].append((f"{name}, only where it is sure" + (f": {right[i][keep].mean():.0%} right" if keep.any() else ""), np.where(big(sure[i]) >= cuts[1], big(best[i]), 0)))
+            trust[i].append(None)
 shapes = {i: [(n, np.where(d <= 1.2 * far[i], d, 0)) for n, d in s] for i, s in shapes.items()}
 pivot = {i: float(np.median(true[i][true[i] > 0])) for i in rooms}
 if not photos:  # say which walk it is where the photo would have said so
@@ -287,19 +314,21 @@ def limits(i):
 
 data = [dict(name=f"{loc[i]} (test recording {i})", **limits(i),
              photo=[f"#{r:02x}{g:02x}{b:02x}" for r, g, b in photos[i][::s, ::s].reshape(-1, 3)] if photos else [],
-             views=[dict(title=n, d=[round(float(m), 2) for m in d[::s, ::s].ravel()]) for n, d in shapes[i]]) for i in rooms]
+             views=[dict(title=n, d=[round(float(m), 2) for m in d[::s, ::s].ravel()], **({} if q is None else dict(s=[int(100 * v) for v in q[::s, ::s].ravel()])))
+                    for (n, d), q in zip(shapes[i], trust[i])]) for i in rooms]
 page = """<!doctype html><html><head><meta charset="utf-8"><title>Echo to depth in 3D</title>
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script></head><body style="font-family:sans-serif;margin:24px">
 <h2>PLACE: true depth against depth from echoes</h2>
 <p>One random test recording per room. Drag to rotate (all views turn together), scroll to zoom. WHO. COLOURS Points far beyond the end of the room are left out. Assumes a field of view of HFOV degrees, so use it for looking, not for measuring.
 Data: Brunetto et al., CC BY-SA 4.0.</p>
-<p>Room: <select id="room"></select> Colours: <select id="paint">PAINT<option value="far">by distance</option></select></p>
+<p>Room: <select id="room"></select> Colours: <select id="paint">PAINT<option value="far">by distance</option></select>SURE</p>
 <div id="view" style="height:600px"></div>
 <script>
 const rooms = DATA, H = ROWS, W = COLS, F = FOCAL;  // F: focal length in grid steps
 const el = id => document.getElementById(id);
 let camera = {eye: {x: 0.75, y: -1.55, z: 0.65}}, busy = false;
-function surface(d) {
+function surface(v) {
+  const cut = el('sure') ? +el('sure').value : 0, d = v.s ? v.d.map((m, n) => v.s[n] >= cut ? m : 0) : v.d;  // points the model is less sure about are left out
   const x = [], up = [], i = [], j = [], k = [];
   d.forEach((m, n) => { const c = n % W, r = (n - c) / W; x.push((c - W / 2 + 0.5) * m / F); up.push((H / 2 - 0.5 - r) * m / F); });
   const add = (a, b, c) => {  // no surface where the distance jumps
@@ -312,10 +341,10 @@ function surface(d) {
 function draw() {
   const room = rooms[el('room').value], n = room.views.length, layout = {margin: {l: 0, r: 0, t: 40, b: 0}, annotations: []};
   const traces = room.views.map((v, c) => {
-    const scene = 'scene' + (c ? c + 1 : ''), t = surface(v.d);
+    const scene = 'scene' + (c ? c + 1 : ''), t = surface(v);
     layout[scene] = {domain: {x: [c / n, (c + 1) / n]}, camera, aspectmode: 'data', xaxis: {title: {text: 'left / right (m)'}, range: room.side},
       yaxis: {title: {text: 'distance (m)'}, range: [0, room.top]}, zaxis: {title: {text: 'height (m)'}, range: room.up}};
-    layout.annotations.push({text: v.title, font: {size: 16}, x: (c + 0.5) / n, y: 1, yanchor: 'bottom', xref: 'paper', yref: 'paper', showarrow: false});
+    layout.annotations.push({text: v.title, font: {size: 16}, x: (c + 0.5) / n, xanchor: 'center', y: 1, yanchor: 'bottom', xref: 'paper', yref: 'paper', showarrow: false});
     if (el('paint').value === 'photo') t.vertexcolor = room.photo;
     else Object.assign(t, {intensity: v.d.map(m => Math.log2(Math.max(m, 0.1))), colorscale: 'Viridis', cmin: -1, cmax: Math.log2(room.top)});
     return Object.assign(t, {scene});
@@ -330,10 +359,13 @@ function draw() {
 }
 rooms.forEach((r, n) => el('room').add(new Option(r.name, n)));
 el('room').onchange = el('paint').onchange = draw;
+if (el('sure')) el('sure').onchange = draw;
 draw();
 </script></body></html>"""
 h, w = U[::s, ::s].shape
 for key, value in dict(PLACE=PLACE, WHO=who, COLOURS="The colours come from the camera photo, only the shape comes from the echoes." if photos else "The colours show the distance.",
+                       SURE="" if sure is None else f' Echoes: <select id="sure"><option value="0">all points</option><option value="{100 * cuts[1]:.0f}">only the half it is surer about</option>'
+                       f'<option value="{100 * cuts[2]:.0f}">only the surest quarter</option></select>',
                        PAINT='<option value="photo">from the photo</option>' if photos else "", HFOV=f"{a.hfov:.0f}", DATA=json.dumps(data, separators=(",", ":")), ROWS=h, COLS=w, FOCAL=round(f / s, 3)).items():
     page = page.replace(key, str(value), 1)
 with open(os.path.join(a.out, stem + "_3d.html"), "w") as fh:
